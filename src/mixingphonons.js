@@ -3475,7 +3475,8 @@ export function binaryAsSuperstructure(binary, family) {
 //      layers, ABC), NiAs-like and CdI2-like layers, corundum, the dichalcogenides,
 //      the 4H Zn2Mo3O8 and rutile (hcp anions, buckled; RUTILE_ON_GRID) and its
 //      orderings, and CsCl (bcc along [111], a net every grid step) all sit on it
-//      (HEX_GRID).
+//      (HEX_GRID). A cubic family can be put along any of its four body diagonals
+//      (hexFamilyVariants); an ordered cubic cell is not the same along all four.
 // For each member: the world sublattice of each of its own sublattices (binaries:
 // its sites in canonical order; templates: the parent's sublattices), or how its
 // cell is placed in the world ('cscl-fold', 'chalcopyrite', 'grid').
@@ -3838,6 +3839,64 @@ function hexFamilyCell(family) {
 
 
 
+let hexVariantCache = new Map();
+function hexFamilyVariants(family) {
+    /*
+    the cells of a family on the close-packed grid in every orientation that gives
+    another cell or another placement of its sites. A cubic family stands on the grid
+    along one of its body diagonals; an ordered or tilted cubic cell is not the same
+    along all four, and the common cell with a hexagonal structure can be much
+    smaller along another one (a monoclinic Li2SnO3-type rocksalt with corundum: 58
+    sites instead of 348). So it is turned by each operation of its cubic world
+    before it is put along [111]. The first is hexFamilyCell, unturned (turn: the
+    cartesian operation); the other families have only that one.
+    */
+    if (hexVariantCache.has(family)) {
+        return hexVariantCache.get(family);
+    }
+    let base = hexFamilyCell(family);
+    let variants = base ? [Object.assign({ turn: IDENTITY3 }, base)] : [];
+    let key = worldMemberKey(family);
+    let world = key === 'cscl' ? null
+        : LATTICE_WORLDS.fcc.members[key] ? 'fcc'
+        : LATTICE_WORLDS.cubic.members[key] ? 'cubic' : null;
+    if (base && world) {
+        // two orientations related by an operation of the grid are one: the other
+        // material is turned by all of those (getWorldMixing). The site order is kept
+        // in the key: the same site set with the atoms placed otherwise is another one
+        let cellKey = (cell) => {
+            let keys = worldOperations('hex').map((operation) => {
+                let H = hermiteRows(mat.matrix_multiply(cell.supercell, operation.P).map((row) => row.map(Math.round)));
+                return JSON.stringify(H) + '|' + cell.sites.map((site) =>
+                    reduceIntoCell(transformWorldSite(site, operation.P, 'hex').n, H).join(',')).join(';');
+            });
+            return keys.sort()[0];
+        };
+        let seen = new Set([cellKey(base)]);
+        let parent = familyWorldCell(family, world);
+        let G = world === 'fcc' ? HEX_GRID.fcc : HEX_GRID.cubic;
+        let sites = LATTICE_WORLDS[world].sites;
+        worldOperations(world).forEach((operation) => {
+            let S = mat.matrix_multiply(parent.supercell, operation.P);
+            let turned = parent.sites.map((site) => transformWorldSite(site, operation.P, world));
+            let cell = {
+                supercell: mat.matrix_multiply(S, G).map((row) => row.map(Math.round)),
+                sites: turned.map((site) => ({ sub: 0, n: rowTimesMatrix(sites[site.sub].red.map((v, k) => v + site.n[k]), G).map(Math.round) })),
+                origin: [0, 0, 0],
+                frame: mat.matrix_multiply(HEX_GRID.cubicFrame, operation.O),
+                turn: operation.O,
+            };
+            let k = cellKey(cell);
+            if (!seen.has(k)) {
+                seen.add(k);
+                variants.push(cell);
+            }
+        });
+    }
+    hexVariantCache.set(family, variants);
+    return variants;
+}
+
 function transformWorldSite(site, P, world) {
     // a world site (sublattice, n) under the operation P of the parent basis
     let sites = LATTICE_WORLDS[world].sites;
@@ -3860,14 +3919,15 @@ function csclFccSites() {
     return sites;
 }
 
-function familyWorldCell(family, world) {
+function familyWorldCell(family, world, variant = 0) {
     /*
     the cell of a family in the world's parent basis and the world sites of its
     canonical sites, as worldCell gives them for an end-member; CsCl in the fcc world
-    is already folded into the doubled cell (prefolded: needs force constants)
+    is already folded into the doubled cell (prefolded: needs force constants). On
+    the close-packed grid, one of its orientations (hexFamilyVariants).
     */
     if (world === 'hex') {
-        let cell = hexFamilyCell(family);
+        let cell = hexFamilyVariants(family)[variant];
         return cell ? Object.assign({ prefolded: false }, cell) : null;
     }
     let member = LATTICE_WORLDS[world].members[worldMemberKey(family)];
@@ -3954,30 +4014,44 @@ function sharedSites(sites1, sites2, S) {
     /*
     the translations t (lattice vectors of the parent, modulo S) that put the most
     sites of sites2 on sites of sites1, and that number: a histogram of the
-    differences between sites on the same sublattice
+    differences between sites on the same sublattice. Each difference is reduced
+    into the box of the Hermite normal form of S (as reduceIntoCell) and counted at
+    its index in that box (the planner calls this for every candidate cell)
     */
-    let counts = new Map();
+    let H = cachedHermite(S);
+    let h0 = H[0][0];
+    let h1 = H[1][1];
+    let h2 = H[2][2];
+    let counts = new Int32Array(h0 * h1 * h2);
+    let seen = [];
     for (let a of sites1) {
         for (let b of sites2) {
-            if (a.sub === b.sub) {
-                let t = reduceIntoCell(a.n.map((v, k) => v - b.n[k]), S);
-                let key = t.join(',');
-                let entry = counts.get(key);
-                if (entry) {
-                    entry.count += 1;
-                } else {
-                    counts.set(key, { t: t, count: 1 });
-                }
+            if (a.sub !== b.sub) {
+                continue;
+            }
+            let x = Math.round(a.n[0] - b.n[0]);
+            let y = Math.round(a.n[1] - b.n[1]);
+            let z = Math.round(a.n[2] - b.n[2]);
+            let q = Math.floor(x / h0);
+            x -= q * h0;
+            y -= q * H[0][1];
+            z -= q * H[0][2];
+            q = Math.floor(y / h1);
+            y -= q * h1;
+            z -= q * H[1][2];
+            z -= Math.floor(z / h2) * h2;
+            let key = (x * h1 + y) * h2 + z;
+            if (counts[key]++ === 0) {
+                seen.push(key);
             }
         }
     }
     let best = 0;
-    counts.forEach((entry) => { best = Math.max(best, entry.count); });
-    let translations = [];
-    counts.forEach((entry) => {
-        if (entry.count === best) {
-            translations.push(entry.t);
-        }
+    seen.forEach((key) => { best = Math.max(best, counts[key]); });
+    let translations = seen.filter((key) => counts[key] === best).map((key) => {
+        let z = key % h2;
+        let y = Math.floor(key / h2) % h1;
+        return [Math.floor(key / (h1 * h2)), y, z];
     });
     if (!best) {
         translations = [[0, 0, 0]];
@@ -4007,7 +4081,10 @@ export function getWorldMixing(family1, family2) {
     basis is only relabelled). Returns the world and the options, best first: the
     operation, S, whether each material is folded, and how many sites coincide
     (after the best shift). The options run from the smallest common cell and the
-    fewest folds to the most shared sites.
+    fewest folds to the most shared sites. On the close-packed grid a cubic family
+    may also stand on any of its body diagonals (variant1, variant2:
+    hexFamilyVariants); only the smallest cells of each combination of folds are
+    kept, as prepareWorldPair uses no other.
     */
     let cacheKey = family1 + '|' + family2;
     if (worldPlanCache.has(cacheKey)) {
@@ -4020,37 +4097,80 @@ export function getWorldMixing(family1, family2) {
         // close-packed grid for the rest (wurtzite with zinc blende, perovskite with
         // rocksalt, ...)
         let world = worlds.indexOf('cubic') !== -1 ? 'cubic' : worlds[0];
-        let cell1 = familyWorldCell(family1, world);
-        let cell2 = familyWorldCell(family2, world);
+        // on the close-packed grid, every orientation of a cubic family (hexFamilyVariants)
+        let count = (family) => (world === 'hex' ? hexFamilyVariants(family).length : 1);
         let shifts = LATTICE_WORLDS[world].cycle ? [0, 1, 2, 3] : [0];
+        // the candidates: every orientation of each material and operation on material 2,
+        // with the common cell and how many sites each material alone fills in it
+        let candidates = [];
+        let common = new Map();
+        for (let variant1 = 0; variant1 < count(family1); variant1++) {
+            let cell1 = familyWorldCell(family1, world, variant1);
+            for (let variant2 = 0; variant2 < count(family2); variant2++) {
+                let cell2 = familyWorldCell(family2, world, variant2);
+                if (!cell1 || !cell2 || (cell1.prefolded && cell2.prefolded)) {
+                    continue;
+                }
+                let det1 = determinant(cell1.supercell);
+                worldOperations(world).forEach((operation, index) => {
+                    let S2 = mat.matrix_multiply(cell2.supercell, operation.P).map((row) => row.map(Math.round));
+                    let key = JSON.stringify(cell1.supercell) + JSON.stringify(S2);
+                    if (!common.has(key)) {
+                        common.set(key, commonSupercell(cell1.supercell, S2));
+                    }
+                    let S = common.get(key);
+                    if (!S) {
+                        return;
+                    }
+                    let det = determinant(S);
+                    let det2 = determinant(S2);
+                    // each material alone already fills too many sites
+                    if (Math.max(cell1.sites.length * det / det1, cell2.sites.length * det / det2) > MAX_UNION_SITES) {
+                        return;
+                    }
+                    candidates.push({ index: index, O: operation.O, P: operation.P, supercell: S, det: det,
+                        fold1: cell1.prefolded || det > det1, fold2: cell2.prefolded || det > det2,
+                        variant1: variant1, variant2: variant2, cell1: cell1, cell2: cell2, S2: S2 });
+                });
+            }
+        }
+        // the shared sites (the slow part) only where they can matter: the smallest
+        // common cells of each combination of folds (prepareWorldPair takes the
+        // smallest cell with folds it can make, then the most shared sites); a larger
+        // cell only when none of the smaller ones stays within MAX_UNION_SITES
         let options = [];
-        if (cell1 && cell2 && !(cell1.prefolded && cell2.prefolded)) {
-            worldOperations(world).forEach((operation, index) => {
-                let S2 = mat.matrix_multiply(cell2.supercell, operation.P).map((row) => row.map(Math.round));
-                let S = commonSupercell(cell1.supercell, S2);
-                if (!S) {
-                    return;
+        for (let fold1 of [false, true]) {
+            for (let fold2 of [false, true]) {
+                let group = candidates.filter((c) => c.fold1 === fold1 && c.fold2 === fold2);
+                let dets = Array.from(new Set(group.map((c) => c.det))).sort((p, q) => p - q);
+                for (let det of dets) {
+                    let found = false;
+                    group.filter((c) => c.det === det).forEach((c) => {
+                        let S = c.supercell;
+                        let sites1 = foldWorldSites(c.cell1.sites, c.cell1.supercell, S);
+                        let sites2 = foldWorldSites(c.cell2.sites.map((site) => transformWorldSite(site, c.P, world)), c.S2, S);
+                        // the most sites in common over the translations prepareWorldPair
+                        // tries (quarters of the body diagonal and lattice vectors modulo
+                        // S), so that the options are the same whichever material comes first
+                        let shared = 0;
+                        for (let j of shifts) {
+                            shared = Math.max(shared, sharedSites(sites1, sites2.map((site) => shiftWorldSite(site, j, world)), S).count);
+                        }
+                        if (sites1.length + sites2.length - shared > MAX_UNION_SITES) {
+                            return;
+                        }
+                        found = true;
+                        options.push({ index: c.index, O: c.O, P: c.P, supercell: S, det: det, fold1: c.fold1, fold2: c.fold2,
+                            shared: shared, variant1: c.variant1, variant2: c.variant2 });
+                    });
+                    if (found) {
+                        break;
+                    }
                 }
-                let det = determinant(S);
-                let fold1 = cell1.prefolded || det > determinant(cell1.supercell);
-                let fold2 = cell2.prefolded || det > determinant(S2);
-                let sites1 = foldWorldSites(cell1.sites, cell1.supercell, S);
-                let sites2 = foldWorldSites(cell2.sites.map((site) => transformWorldSite(site, operation.P, world)), S2, S);
-                // the most sites in common over the translations prepareWorldPair tries
-                // (quarters of the body diagonal and lattice vectors modulo S), so that
-                // the options are the same whichever material comes first
-                let shared = 0;
-                for (let j of shifts) {
-                    shared = Math.max(shared, sharedSites(sites1, sites2.map((site) => shiftWorldSite(site, j, world)), S).count);
-                }
-                if (sites1.length + sites2.length - shared > MAX_UNION_SITES) {
-                    return;
-                }
-                options.push({ index: index, O: operation.O, P: operation.P, supercell: S, det: det, fold1: fold1, fold2: fold2, shared: shared });
-            });
+            }
         }
         options.sort((p, q) => p.det - q.det || (p.fold1 + p.fold2) - (q.fold1 + q.fold2) ||
-            q.shared - p.shared || p.index - q.index);
+            q.shared - p.shared || p.variant1 - q.variant1 || p.variant2 - q.variant2 || p.index - q.index);
         if (options.length) {
             plan = { world: world, options: options };
         }
@@ -4059,17 +4179,19 @@ export function getWorldMixing(family1, family2) {
     return plan;
 }
 
-function worldCell(endpoint, world) {
+function worldCell(endpoint, world, variant = 0) {
     /*
     an end-member in a lattice world: its supercell S of the world parent (canonical
     lattice = S H), canonical lattice and reduced positions, and the world site
-    (sublattice, lattice vector n in the parent basis) of each of its sites
+    (sublattice, lattice vector n in the parent basis) of each of its sites. On the
+    close-packed grid, in one of its orientations (hexFamilyVariants): the frame
+    turns its canonical cell onto the grid.
     */
     if (world === 'hex') {
         // the grid sites of the family; the canonical cell and positions of the
         // end-member (through its fcc or cubic world cell for the cubic families, which
         // checks the setting)
-        let family = hexFamilyCell(endpoint.family);
+        let family = hexFamilyVariants(endpoint.family)[variant];
         let key = worldMemberKey(endpoint.family);
         let own = key === 'cscl' ? worldCell(endpoint, 'cubic')
             : LATTICE_WORLDS.fcc.members[key] ? worldCell(endpoint, 'fcc')
@@ -4428,11 +4550,11 @@ function prepareWorldPair(endpoint1, endpoint2) {
     }
     let top = feasible.filter((option) => option.det === feasible[0].det &&
         option.fold1 + option.fold2 === feasible[0].fold1 + feasible[0].fold2 && option.shared === feasible[0].shared);
-    let place = (endpoint) => {
+    let place = (endpoint, variant) => {
         if (LATTICE_WORLDS[world].members[worldMemberKey(endpoint.family)] === 'cscl-fold') {
             return csclInFccWorld(endpoint);
         }
-        let info = worldCell(endpoint, world);
+        let info = worldCell(endpoint, world, variant);
         // the close-packed grid has its own frame (z the stacking axis): turn into it
         let placed = info.frame && !sameIntegerMatrix(info.frame, IDENTITY3)
             ? reframeEndpoint(endpoint, info, info.frame, IDENTITY3)
@@ -4451,8 +4573,15 @@ function prepareWorldPair(endpoint1, endpoint2) {
         }
         return foldIntoWorld(placed.endpoint, placed.info, R);
     };
-    let base1 = place(endpoint1);
-    let base2 = place(endpoint2);
+    // each material in the orientations the options use (one, but on the close-packed grid)
+    let placed = new Map();
+    let placeOnce = (endpoint, variant, which) => {
+        let key = which + ':' + (variant || 0);
+        if (!placed.has(key)) {
+            placed.set(key, place(endpoint, variant || 0));
+        }
+        return placed.get(key);
+    };
     let shifts = LATTICE_WORLDS[world].cycle ? [0, 1, 2, 3] : [0];
     let order = materialOrderKey(endpoint1) <= materialOrderKey(endpoint2);
     let best = null;
@@ -4468,7 +4597,11 @@ function prepareWorldPair(endpoint1, endpoint2) {
     let tieKey = (option, t, S) => {
         let index = option.index;
         let cell = S;
+        let variants = [option.variant1 || 0, option.variant2 || 0];
         if (!order) {
+            // the material first by name is material 2 here: it keeps its orientation,
+            // material 1 is turned by O^-1 on top of its own
+            variants.reverse();
             index = operations.findIndex((operation) => sameIntegerMatrix(operation.O, mat.matrix_transpose(option.O)));
             let P = operations[index].P;
             t = rowTimesMatrix(t, P).map((v) => -v);
@@ -4476,7 +4609,7 @@ function prepareWorldPair(endpoint1, endpoint2) {
         }
         let j = shifts.find((jj) => isInteger(t.map((v, k) => v - jj * quarter[k])));
         let n = reduceIntoCell(t.map((v, k) => Math.round(v - j * quarter[k])), hermiteRows(cell));
-        return [index, j].concat(n);
+        return variants.concat([index, j]).concat(n);
     };
     let before = (p, q) => {
         for (let i = 0; i < p.length; i++) {
@@ -4488,6 +4621,8 @@ function prepareWorldPair(endpoint1, endpoint2) {
     };
     for (let option of top) {
         let S = option.supercell;
+        let base1 = placeOnce(endpoint1, option.variant1, 1);
+        let base2 = placeOnce(endpoint2, option.variant2, 2);
         let p1 = into(base1, S);
         let turned = reframeEndpoint(base2.endpoint, Object.assign({}, base2.info, {
             sites: base2.info.sites.map((site) => transformWorldSite(site, option.P, world)),
@@ -4527,12 +4662,12 @@ function prepareWorldPair(endpoint1, endpoint2) {
                 let tie = tieKey(option, t, S);
                 if (!best || score > best.score || before(tie, best.tie)) {
                     best = { option: option, score: score, tie: tie, shift: j, translation: n, t: t,
-                        keys1: keys1, keys2: keys2, index1: index1, p1: p1, p2: p2, S: S };
+                        keys1: keys1, keys2: keys2, index1: index1, p1: p1, p2: p2, S: S, base1: base1, base2: base2 };
                 }
             }
         }
     }
-    let { p1, p2, S, keys1, index1 } = best;
+    let { p1, p2, S, keys1, index1, base1, base2 } = best;
     // the translation in reduced coordinates of the common cell, with the offsets of
     // the two grids (the close-packed grid need not have its origin on an atom)
     let origin1 = base1.info.origin || [0, 0, 0];
@@ -4570,7 +4705,8 @@ function prepareWorldPair(endpoint1, endpoint2) {
             ownPositions2: p2.info.positions,
             shift2: best.shift,
             // the chosen arrangement (operation index, shift) and its tie key, for checks
-            arrangement: { operation: best.option.index, shift: best.shift, translation: best.translation, tie: best.tie, score: best.score },
+            arrangement: { operation: best.option.index, shift: best.shift, translation: best.translation, tie: best.tie, score: best.score,
+                variants: [best.option.variant1 || 0, best.option.variant2 || 0] },
         },
     };
 }

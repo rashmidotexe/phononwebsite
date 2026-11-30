@@ -368,3 +368,48 @@ describe('close-packed structures on one grid (wurtzite, zinc blende, rocksalt, 
         assert.equal(getWorldMixing('wurtzite', 'zmo').world, 'hex');
     });
 });
+
+describe('cubic orderings along another body diagonal of the close-packed grid', () => {
+    let opticalDiff = (a, b) => {
+        let worst = 0;
+        a.forEach((row, k) => row.forEach((v, n) => {
+            if (Math.abs(v) > 1) {
+                worst = Math.max(worst, Math.abs(v - b[k][n]));
+            }
+        }));
+        return worst;
+    };
+
+    it('finds smaller common cells by turning an ordered cubic cell', () => {
+        // alpha-NaFeO2 rocksalt with a 3R dichalcogenide: its [111] ordering axis
+        // turned onto the stacking axis halves the common cell
+        let layered = getWorldMixing('rocksalt-ABX2-R3m', 'tmd-3R').options[0];
+        assert.equal(layered.det, 24);
+        assert.equal(layered.variant1, 1);
+        // Li2ZrO3-type rocksalt with corundum: 58 sites, refused before (348)
+        let plan = getWorldMixing('rocksalt-A2BX3-C2c', 'corundum');
+        assert.equal(plan.world, 'hex');
+        assert.equal(plan.options[0].det, 216);
+        assert.ok(plan.options[0].variant1 > 0);
+    });
+
+    it('mixes NaInS2 with 3R MoS2 on a cell of 5 sites, both orders alike', async () => {
+        let s = sampleMixingPair(endpoint('phonondb-NaInS2-mp-20289.json.gz', 'NaInS2'), endpoint('phonondb-MoS2-3R-mp-1434.json.gz', 'MoS2'));
+        let r = sampleMixingPair(endpoint('phonondb-MoS2-3R-mp-1434.json.gz', 'MoS2'), endpoint('phonondb-NaInS2-mp-20289.json.gz', 'NaInS2'));
+        assert.equal(s.union.map1.length, 5);
+        assert.deepEqual(s.union.arrangement.variants, [1, 0]);
+        assert.deepEqual(r.union.arrangement.variants, [0, 1]);
+        let start = await computeMixedPhonon(s, 0);
+        assert.ok(opticalDiff(start.eigenvalues, await computeReferenceEigenvalues(s)) < 1e-6);
+        let end = await computeMixedPhonon(s, 1);
+        assert.ok(opticalDiff(end.eigenvalues, await computeReferenceEigenvalues(r)) < 1e-6);
+        let half = await computeMixedPhonon(s, 0.5);
+        assert.ok(opticalDiff(half.eigenvalues, (await computeMixedPhonon(r, 0.5)).eigenvalues) < 1e-4);
+        s.qpoints.forEach((q, k) => {
+            if (q.every((v) => Math.abs(v) < 1e-9)) {
+                let acoustic = half.eigenvalues[k].map(Math.abs).sort((p, q2) => p - q2).slice(0, 3);
+                assert.ok(acoustic.every((v) => v < 0.05), 'acoustic ' + acoustic);
+            }
+        });
+    });
+});
