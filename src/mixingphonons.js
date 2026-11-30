@@ -4903,10 +4903,21 @@ async function diagonalize(matrix) {
     };
 }
 
-export async function computeReferenceEigenvalues(sampled) {
+function progressReporter(options, total) {
+    /*
+    options.progress(done, total), awaited after every q-point: a caller in a worker
+    reports it and may stop the computation there by throwing
+    */
+    let progress = options && options.progress;
+    return progress ? (done) => progress(done, total) : () => null;
+}
+
+export async function computeReferenceEigenvalues(sampled, options = {}) {
+    let report = progressReporter(options, sampled.qpoints.length);
     let eigenvalues = [];
     for (let k = 0; k < sampled.qpoints.length; k++) {
         eigenvalues.push((await diagonalize(sampled.matrices1[k])).frequencies);
+        await report(k + 1);
     }
     return eigenvalues;
 }
@@ -5423,7 +5434,7 @@ function presentInFileFrame(data, endpoint) {
     });
 }
 
-export async function computeMixedPhonon(sampled, x, massFraction = x) {
+export async function computeMixedPhonon(sampled, x, massFraction = x, options = {}) {
     /*
     diagonalize the virtual-crystal D_alloy (mixed force constants and masses)
     on the common path and return it in the internal json format of PhononJson.
@@ -5432,10 +5443,14 @@ export async function computeMixedPhonon(sampled, x, massFraction = x) {
     lattice. massFraction mixes the site masses, M = (1-y) M_1 + y M_2, and
     defaults to x (plain virtual crystal). The masses only divide the mixed
     force constants, so any choice keeps the acoustic sum rule.
+
+    options.progress(done, total) is awaited after each q-point is set up and after
+    each is diagonalized (total = 2 nq).
     */
     if (sampled.union) {
-        return computeUnionMixedPhonon(sampled, x, massFraction);
+        return computeUnionMixedPhonon(sampled, x, massFraction, options);
     }
+    let report = progressReporter(options, 2 * sampled.qpoints.length);
     let endpoint1 = sampled.endpoint1;
     let endpoint2 = sampled.endpoint2;
     let natoms = endpoint1.siteTypes.length;
@@ -5487,7 +5502,9 @@ export async function computeMixedPhonon(sampled, x, massFraction = x) {
     let gauge1 = (matrix, q) => changeGauge(matrix, q, positions1, positionsRed);
     let gauge2 = (matrix, q) => changeGauge(matrix, q, positions2, positionsRed);
 
-    let matrices = sampled.qpoints.map((q, k) => {
+    let matrices = [];
+    for (let k = 0; k < sampled.qpoints.length; k++) {
+        let q = sampled.qpoints[k];
         if (nacPayload) {
             // mixed short-range force constants + dipole-dipole term of the mixed crystal
             let matrix = mixForceConstantMatrices(
@@ -5497,14 +5514,16 @@ export async function computeMixedPhonon(sampled, x, massFraction = x) {
             );
             // the full Ewald sum, matching what was subtracted from the end-members
             addGonzeDipoleDipole(nacPayload, q, sampled.qDirections[k], matrix, frequencyFactorSq);
-            return matrix;
+            matrices.push(matrix);
+        } else {
+            matrices.push(mixForceConstantMatrices(
+                gauge1(sampled.matrices1[k], q), endpoint1.siteMasses,
+                gauge2(sampled.matrices2[k], q), endpoint2.siteMasses,
+                masses, x
+            ));
         }
-        return mixForceConstantMatrices(
-            gauge1(sampled.matrices1[k], q), endpoint1.siteMasses,
-            gauge2(sampled.matrices2[k], q), endpoint2.siteMasses,
-            masses, x
-        );
-    });
+        await report(k + 1);
+    }
     if (x !== 0 && x !== 1) {
         // a pure end-member is drawn as it is (a file's own residual, e.g. the 0.02 cm^-1
         // of the QE Zn2Mo3O8, is not the mixture's)
@@ -5515,6 +5534,7 @@ export async function computeMixedPhonon(sampled, x, massFraction = x) {
     let vectors = [];
     for (let k = 0; k < sampled.qpoints.length; k++) {
         let solution = await diagonalize(matrices[k]);
+        matrices[k] = null;
         eigenvalues.push(solution.frequencies);
 
         // mass-weighted eigenvectors -> displacements with the mixed site masses
@@ -5532,6 +5552,7 @@ export async function computeMixedPhonon(sampled, x, massFraction = x) {
             modes.push(atoms);
         }
         vectors.push(modes);
+        await report(sampled.qpoints.length + k + 1);
     }
 
     // displacements in the convention of the files (PhononDB 'avg-mass-normalized':
@@ -5569,7 +5590,7 @@ export async function computeMixedPhonon(sampled, x, massFraction = x) {
     return presentInFileFrame(data, endpoint1);
 }
 
-async function computeUnionMixedPhonon(sampled, x, massFraction) {
+async function computeUnionMixedPhonon(sampled, x, massFraction, options = {}) {
     /*
     the virtual crystal of two structures on a common lattice (prepareWorldPair):
     every site either end-member fills, with a vacancy where only the other one
@@ -5649,7 +5670,10 @@ async function computeUnionMixedPhonon(sampled, x, massFraction) {
     }
     let factorSq = recompute ? endpoint1.frequencyFactor * endpoint1.frequencyFactor : 1;
 
-    let matrices = sampled.qpoints.map((q, k) => {
+    let report = progressReporter(options, 2 * sampled.qpoints.length);
+    let matrices = [];
+    for (let k = 0; k < sampled.qpoints.length; k++) {
+        let q = sampled.qpoints[k];
         let d1 = changeGauge(recompute ? sampled.shortRange1[k] : sampled.matrices1[k], q, from1, to1);
         let d2 = changeGauge(recompute ? sampled.shortRange2[k] : sampled.matrices2[k], q, from2, to2);
         let out = zeroMatrix(3 * natoms);
@@ -5676,8 +5700,9 @@ async function computeUnionMixedPhonon(sampled, x, massFraction) {
         if (nacPayload) {
             addGonzeDipoleDipole(nacPayload, q, sampled.qDirections[k], out, factorSq);
         }
-        return out;
-    });
+        matrices.push(out);
+        await report(k + 1);
+    }
     if (x !== 0 && x !== 1) {
         imposeAcousticSumRule(matrices, sampled.qpoints, activeMasses, activePositions, lattice);
     }
@@ -5688,12 +5713,14 @@ async function computeUnionMixedPhonon(sampled, x, massFraction) {
     let vectors = [];
     for (let k = 0; k < sampled.qpoints.length; k++) {
         let solution = await diagonalize(matrices[k]);
+        matrices[k] = null;
         eigenvalues.push(solution.frequencies);
         // displacements, in the convention of the files (see computeMixedPhonon)
         vectors.push(solution.vectors.map((vector) => activeMasses.map((mass, a) => [0, 1, 2].map((d) => [
             vector[a * 3 + d][0] * amplitude / Math.sqrt(mass),
             vector[a * 3 + d][1] * amplitude / Math.sqrt(mass),
         ]))));
+        await report(sampled.qpoints.length + k + 1);
     }
     // the species drawn on a site: the one there, on a site both fill the majority one
     let atomTypes = active.map((s) => {

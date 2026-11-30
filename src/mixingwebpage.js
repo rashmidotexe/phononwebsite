@@ -4,13 +4,10 @@ import { PhononJson } from './phononjson.js';
 import { PhononHighcharts } from './phononhighcharts.js';
 import { PhononWebpage } from './phononwebpage.js';
 import {
-    buildMixingEndpoint,
-    sampleMixingPair,
-    computeMixedPhonon,
-    computeReferenceEigenvalues,
     getParentFamily,
     getWorldMixing,
 } from './mixingphonons.js';
+import { createMixingRunner, MixingCancelled } from './mixingjobs.js';
 import { loadMaterialsProjectDielectric } from './mpdielectric.js';
 import * as utils from './utils.js';
 
@@ -42,7 +39,46 @@ export class MixingHighcharts extends PhononHighcharts {
     */
 
     getGraph(phonon) {
-        super.getGraph(phonon);
+        /*
+        one series per band, its path segments separated by gaps, instead of one per
+        band and segment: a common cell of 156 sites has 468 bands on 7 segments,
+        and Highcharts takes seconds to draw thousands of series. With the mode
+        weights on, the bands are drawn as on the phonon page.
+        */
+        if (this.showModeWeights) {
+            super.getGraph(phonon);
+        } else {
+            this.highcharts = [];
+            let eival = phonon.eigenvalues;
+            let dists = phonon.distances;
+            let markerRadius = dists.length === 1 ? 5 : 1;
+            let segments = [];
+            phonon.line_breaks.forEach(([start, end]) => {
+                segments.push(...this.getPlotSegments(phonon, start, end));
+            });
+            for (let n = 0; n < eival[0].length; n++) {
+                let data = [];
+                segments.forEach(([start, end]) => {
+                    if (data.length) {
+                        data.push({ x: data[data.length - 1].x, y: null });
+                    }
+                    for (let k = start; k < end; k++) {
+                        data.push({ x: dists[k], y: eival[k][n], kIndex: k });
+                    }
+                });
+                this.highcharts.push({
+                    name: n + "",
+                    bandIndex: n,
+                    color: '#0066FF',
+                    lineWidth: 2,
+                    zIndex: 5,
+                    showInLegend: false,
+                    marker: { radius: markerRadius, symbol: "circle" },
+                    turboThreshold: 0,
+                    data: data
+                });
+            }
+        }
 
         let reference = phonon.reference_eigenvalues;
         if (!reference) {
@@ -52,25 +88,29 @@ export class MixingHighcharts extends PhononHighcharts {
         let dists = phonon.distances;
         let nbands = reference[0].length;
         for (let n = 0; n < nbands; n++) {
+            let data = [];
             for (let i = 0; i < phonon.line_breaks.length; i++) {
-                let data = [];
+                if (data.length) {
+                    data.push([data[data.length - 1][0], null]);
+                }
                 for (let k = phonon.line_breaks[i][0]; k < phonon.line_breaks[i][1]; k++) {
                     data.push([dists[k], reference[k][n]]);
                 }
-                this.highcharts.push({
-                    name: 'reference',
-                    isReferenceSeries: true,
-                    color: '#555555',
-                    dashStyle: 'Dot',
-                    lineWidth: 1.5,
-                    zIndex: 4,
-                    enableMouseTracking: false,
-                    showInLegend: false,
-                    states: { inactive: { opacity: 1 } },
-                    marker: { enabled: false },
-                    data: data
-                });
             }
+            this.highcharts.push({
+                name: 'reference',
+                isReferenceSeries: true,
+                color: '#555555',
+                dashStyle: 'Dot',
+                lineWidth: 1.5,
+                zIndex: 4,
+                enableMouseTracking: false,
+                showInLegend: false,
+                states: { inactive: { opacity: 1 } },
+                marker: { enabled: false },
+                turboThreshold: 0,
+                data: data
+            });
         }
     }
 }
@@ -120,8 +160,12 @@ export class MixingWebpage extends PhononWebpage {
         this.rawCache = new Map();
         this.pairCache = null;
         this.mixToken = 0;
-        // a slider-triggered mixture is waiting to run
-        this.mixScheduled = false;
+        // the mixing runs in a worker (mixingjobs.js), one per pair of materials
+        this.mixer = null;
+        // the slider step being computed ({ started, done, total }), and whether the
+        // slider moved meanwhile (the step to run next uses the latest values)
+        this.mixRunning = null;
+        this.mixAgain = false;
     }
 
     setMaterial2List(dom_mat2, dom_note) { this.dom_mat2 = dom_mat2; this.dom_mat2_note = dom_note; }
@@ -168,7 +212,7 @@ export class MixingWebpage extends PhononWebpage {
                 note += ". ";
             }
             if (sampled.coarsePath) {
-                note += "For a cell this large the band path is sampled more coarsely, and each change of the slider takes longer (up to about 20 seconds for the largest cells). ";
+                note += "For a cell this large the band path is sampled more coarsely, and each change of the slider takes several seconds (up to about 15 for the largest cells); a new slider position replaces one still being computed. ";
             }
         }
         if (nacMode === 'interpolated' && this.material2) {
@@ -682,7 +726,11 @@ export class MixingWebpage extends PhononWebpage {
         }
     }
 
-    async getSampledPair() {
+    async getSampledPair(onProgress) {
+        /*
+        the summary of the pair (summarizePair) and the bands of material 1; the
+        pair itself (its dynamical matrices on the common path) stays in the worker
+        */
         let key = this.material1.url + "::" + this.material2.url;
         if (this.pairCache && this.pairCache.key === key) {
             return this.pairCache;
@@ -694,15 +742,44 @@ export class MixingWebpage extends PhononWebpage {
         // cannot be recognised from the cell alone)
         let entry1 = Object.assign({}, this.findMaterial(this.material1.url), { name: this.material1.name });
         let entry2 = Object.assign({}, this.findMaterial(this.material2.url), { name: this.material2.name });
-        let endpoint1 = buildMixingEndpoint(raws[0], entry1, dielectric1);
-        let endpoint2 = buildMixingEndpoint(raws[1], entry2, dielectric2);
-        let sampled = sampleMixingPair(endpoint1, endpoint2);
-        if (!sampled.qpoints.length) {
-            throw new Error("The two materials have no high-symmetry segment in common.");
+        if (key !== this.material1.url + "::" + this.material2.url) {
+            throw new MixingCancelled();
         }
-        let reference = await computeReferenceEigenvalues(sampled);
-        this.pairCache = { key: key, sampled: sampled, reference: reference };
+        // a new pair: a new worker (the previous one, and anything it still computes, goes)
+        if (this.mixer) {
+            this.mixer.dispose();
+        }
+        this.pairCache = null;
+        let mixer = createMixingRunner();
+        this.mixer = mixer;
+        let result = await mixer.setPair(raws, [entry1, entry2], [dielectric1, dielectric2], onProgress);
+        if (mixer !== this.mixer) {
+            throw new MixingCancelled();
+        }
+        this.pairCache = { key: key, sampled: result.summary, reference: result.reference };
         return this.pairCache;
+    }
+
+    setMixProgress(fraction) {
+        let progress = document.getElementById('progress');
+        if (progress) {
+            progress.style.width = fraction === null ? '0%' : (100 * Math.max(0, Math.min(1, fraction))) + '%';
+        }
+    }
+
+    shouldCancelMix() {
+        /*
+        a slider move during a step: stop the step if it still has a while to go
+        (more than half a second, from its progress so far), otherwise let it finish
+        and draw it, so that a mixture of small cells follows the slider
+        */
+        let running = this.mixRunning;
+        if (!running || !running.total || !running.done) {
+            return false;
+        }
+        let elapsed = Date.now() - running.started;
+        let remaining = elapsed * (running.total - running.done) / running.done;
+        return remaining > 500;
     }
 
     getMixingTitle() {
@@ -733,7 +810,7 @@ export class MixingWebpage extends PhononWebpage {
             " (" + family + percent + " % " + utils.format_formula_html(this.material2.name) + mass + ")";
     }
 
-    async refreshMixing(pairChanged, callback, scheduled = false) {
+    async refreshMixing(pairChanged, callback) {
         if (!this.material1) {
             return;
         }
@@ -741,23 +818,25 @@ export class MixingWebpage extends PhononWebpage {
         if (!this.material2) {
             // plain material 1, as on the phonon page
             this.mixToken += 1;
+            if (this.mixer) {
+                this.mixer.dispose();
+                this.mixer = null;
+            }
+            this.pairCache = null;
+            this.mixRunning = null;
+            this.mixAgain = false;
+            this.setMixProgress(null);
             this.updateMixingNote(null);
             super.loadURL(this.material1.url_vars, callback);
             return;
         }
 
-        if (!pairChanged && !scheduled) {
-            // slider moves: computing a mixture blocks the page, so the moves made
-            // meanwhile queue up; run once, from a timer, with the latest values
-            // instead of once per move
-            if (!this.mixScheduled) {
-                this.mixScheduled = true;
-                setTimeout(() => {
-                    this.mixScheduled = false;
-                    if (this.material2) {
-                        this.refreshMixing(false, null, true);
-                    }
-                }, 0);
+        if (!pairChanged && this.mixRunning) {
+            // a slider move during a step: run once more with the latest values when
+            // it ends, and stop it now if it is a long one
+            this.mixAgain = true;
+            if (this.mixer && this.shouldCancelMix()) {
+                this.mixer.cancel();
             }
             return;
         }
@@ -768,12 +847,36 @@ export class MixingWebpage extends PhononWebpage {
         let x = this.character;
         let massFraction = this.getMassFraction();
         if (pairChanged) {
+            this.mixAgain = false;
+            if (this.mixRunning && this.mixer) {
+                // a step of the previous call is not wanted any more
+                this.mixer.cancel();
+            }
             this.startLoadingFeedback(this.material1.name + " + " + this.material2.name);
         }
+        let running = { started: Date.now(), done: 0, total: 0 };
+        this.mixRunning = running;
+        // a new pair: the bands of material 1 are the first half of the bar
+        let pairShare = pairChanged && !(this.pairCache &&
+            this.pairCache.key === this.material1.url + "::" + this.material2.url) ? 0.5 : 0;
 
         try {
-            let pair = await this.getSampledPair();
-            let data = await computeMixedPhonon(pair.sampled, x, massFraction);
+            let pair = await this.getSampledPair((done, total) => {
+                if (token === this.mixToken) {
+                    this.setMixProgress(pairShare * done / total);
+                }
+            });
+            if (token !== this.mixToken) {
+                return;
+            }
+            running.started = Date.now();
+            let data = await this.mixer.mix(x, massFraction, (done, total) => {
+                running.done = done;
+                running.total = total;
+                if (token === this.mixToken) {
+                    this.setMixProgress(pairShare + (1 - pairShare) * done / total);
+                }
+            });
             if (token !== this.mixToken) {
                 return;
             }
@@ -803,9 +906,19 @@ export class MixingWebpage extends PhononWebpage {
                 callback();
             }
         } catch (error) {
-            console.error(error);
-            if (token === this.mixToken) {
+            if (token === this.mixToken && !(error instanceof MixingCancelled)) {
+                console.error(error);
                 this.failLoadingFeedback({ message: error.message });
+            }
+        } finally {
+            if (token === this.mixToken) {
+                this.mixRunning = null;
+                this.setMixProgress(null);
+                if (this.mixAgain) {
+                    // the slider moved meanwhile: its latest values
+                    this.mixAgain = false;
+                    this.refreshMixing(false);
+                }
             }
         }
     }

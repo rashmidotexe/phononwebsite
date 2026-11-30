@@ -52,6 +52,17 @@ export default [
         plugins,
     },
     {
+        input: 'src/mixingworker.js',
+        output: [
+            {
+                format: 'es',
+                file: 'build/mixingworker.js',
+                sourcemap: true,
+            }
+        ],
+        plugins,
+    },
+    {
         input: 'src/alloymain.js',
         output: [
             {
