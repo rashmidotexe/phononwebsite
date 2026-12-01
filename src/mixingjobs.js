@@ -8,8 +8,10 @@ cannot start) the same calls run on the page itself, as before.
 
 The worker keeps the sampled pair (the end-members' dynamical matrices on the
 common path, sampleMixingPair); the page gets only what it shows: a summary of the
-pair, the bands of material 1, and each mixture, with its eigenvalues and
-eigenvectors sent as flat typed arrays (transferred, not copied).
+pair, the bands of material 1, and each mixture, with its eigenvalues and mode
+weights sent as flat typed arrays (transferred, not copied). The displacements of
+a q-point are computed when the page shows it (vectors()): those of every q-point
+would take most of the memory of a large cell.
 */
 import {
     buildMixingEndpoint,
@@ -63,67 +65,111 @@ export function samplePair(raws, entries, dielectrics) {
     return sampled;
 }
 
+export function packModes(modes, natoms) {
+    // the displacements [mode][atom][axis][re, im] of one q-point as a Float64Array
+    let flat = new Float64Array(modes.length * natoms * 6);
+    let v = 0;
+    for (let n = 0; n < modes.length; n++) {
+        let atoms = modes[n];
+        for (let a = 0; a < natoms; a++) {
+            let axes = atoms[a];
+            for (let d = 0; d < 3; d++) {
+                flat[v++] = axes[d][0];
+                flat[v++] = axes[d][1];
+            }
+        }
+    }
+    return flat;
+}
+
+export function unpackModes(flat, nmodes, natoms, offset = 0) {
+    let modes = new Array(nmodes);
+    let v = offset;
+    for (let n = 0; n < nmodes; n++) {
+        let atoms = new Array(natoms);
+        for (let a = 0; a < natoms; a++) {
+            atoms[a] = [
+                [flat[v], flat[v + 1]],
+                [flat[v + 2], flat[v + 3]],
+                [flat[v + 4], flat[v + 5]],
+            ];
+            v += 6;
+        }
+        modes[n] = atoms;
+    }
+    return modes;
+}
+
 export function packMixedData(data) {
     /*
-    the eigenvalues [q][mode] and displacements [q][mode][atom][axis][re, im] of a
-    mixture as two Float64Arrays; everything else as it is
+    the eigenvalues [q][mode], displacements [q][mode][atom][axis][re, im] (when
+    they were computed at every q-point; the band steps of the page leave them out)
+    and mode weights [q][mode][type] of a mixture as Float64Arrays; everything else
+    as it is
     */
     let nq = data.eigenvalues.length;
     let nmodes = nq ? data.eigenvalues[0].length : 0;
     let natoms = data.natoms;
     let eigenvalues = new Float64Array(nq * nmodes);
-    let vectors = new Float64Array(nq * nmodes * natoms * 6);
+    let withVectors = nq > 0 && data.vectors.every((modes) => modes.length === nmodes);
+    let vectors = new Float64Array(withVectors ? nq * nmodes * natoms * 6 : 0);
+    let ntypes = data.mode_weights ? data.mode_weights.atom_numbers.length : 0;
+    let weights = new Float64Array(data.mode_weights ? nq * nmodes * ntypes : 0);
     let e = 0;
-    let v = 0;
+    let w = 0;
     for (let k = 0; k < nq; k++) {
         let values = data.eigenvalues[k];
-        let modes = data.vectors[k];
         for (let n = 0; n < nmodes; n++) {
             eigenvalues[e++] = values[n];
-            let atoms = modes[n];
-            for (let a = 0; a < natoms; a++) {
-                let axes = atoms[a];
-                for (let d = 0; d < 3; d++) {
-                    vectors[v++] = axes[d][0];
-                    vectors[v++] = axes[d][1];
+            if (data.mode_weights) {
+                let shares = data.mode_weights.weights[k][n];
+                for (let t = 0; t < ntypes; t++) {
+                    weights[w++] = shares[t];
                 }
             }
+        }
+        if (withVectors) {
+            vectors.set(packModes(data.vectors[k], natoms), k * nmodes * natoms * 6);
         }
     }
     let rest = Object.assign({}, data);
     delete rest.eigenvalues;
     delete rest.vectors;
-    return { data: rest, shape: [nq, nmodes, natoms], eigenvalues: eigenvalues, vectors: vectors };
+    if (data.mode_weights) {
+        rest.mode_weights = { atom_numbers: data.mode_weights.atom_numbers };
+    }
+    return { data: rest, shape: [nq, nmodes, natoms, ntypes], eigenvalues: eigenvalues, vectors: vectors, weights: weights };
 }
 
 export function unpackMixedData(packed) {
-    let [nq, nmodes, natoms] = packed.shape;
+    let [nq, nmodes, natoms, ntypes = 0] = packed.shape;
     let flatValues = packed.eigenvalues;
-    let flatVectors = packed.vectors;
+    let withVectors = packed.vectors.length > 0;
+    let flatWeights = packed.weights;
     let eigenvalues = [];
     let vectors = [];
+    let weights = [];
     let e = 0;
-    let v = 0;
+    let w = 0;
     for (let k = 0; k < nq; k++) {
         let values = new Array(nmodes);
-        let modes = new Array(nmodes);
+        let shares = new Array(nmodes);
         for (let n = 0; n < nmodes; n++) {
             values[n] = flatValues[e++];
-            let atoms = new Array(natoms);
-            for (let a = 0; a < natoms; a++) {
-                atoms[a] = [
-                    [flatVectors[v], flatVectors[v + 1]],
-                    [flatVectors[v + 2], flatVectors[v + 3]],
-                    [flatVectors[v + 4], flatVectors[v + 5]],
-                ];
-                v += 6;
+            if (flatWeights && flatWeights.length) {
+                shares[n] = Array.from(flatWeights.subarray(w, w + ntypes));
+                w += ntypes;
             }
-            modes[n] = atoms;
         }
         eigenvalues.push(values);
-        vectors.push(modes);
+        vectors.push(withVectors ? unpackModes(packed.vectors, nmodes, natoms, k * nmodes * natoms * 6) : []);
+        weights.push(shares);
     }
-    return Object.assign({}, packed.data, { eigenvalues: eigenvalues, vectors: vectors });
+    let data = Object.assign({}, packed.data, { eigenvalues: eigenvalues, vectors: vectors });
+    if (packed.data.mode_weights && flatWeights) {
+        data.mode_weights = { atom_numbers: packed.data.mode_weights.atom_numbers, weights: weights };
+    }
+    return data;
 }
 
 class InlineMixing {
@@ -145,9 +191,16 @@ class InlineMixing {
     }
 
     async mix(x, massFraction, onProgress) {
+        // the bands: frequencies and mode weights, no displacements (vectors())
         return computeMixedPhonon(this.sampled, x, massFraction, {
+            vectors: false,
             progress: (done, total) => onProgress && onProgress(done, total),
         });
+    }
+
+    async vectors(x, massFraction, k) {
+        // the displacements [mode][atom][axis][re, im] of the mixture at q-point k
+        return (await computeMixedPhonon(this.sampled, x, massFraction, { vectors: k })).vectors[k];
     }
 
     cancel() {
@@ -201,6 +254,8 @@ class WorkerMixing {
             job.reject(new MixingCancelled());
         } else if (message.type === 'mix') {
             job.resolve(unpackMixedData(message.packed));
+        } else if (message.type === 'vectors') {
+            job.resolve(unpackModes(message.flat, message.nmodes, message.natoms));
         } else {
             job.resolve(message.result);
         }
@@ -220,6 +275,11 @@ class WorkerMixing {
         let promise = this.request({ type: 'mix', x: x, massFraction: massFraction }, onProgress);
         this.running = this.nextId;
         return promise;
+    }
+
+    vectors(x, massFraction, k) {
+        // dropped by the worker (MixingCancelled) once a newer step has started
+        return this.request({ type: 'vectors', x: x, massFraction: massFraction, k: k, after: this.running || 0 });
     }
 
     cancel() {

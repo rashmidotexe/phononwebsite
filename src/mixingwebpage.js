@@ -886,6 +886,7 @@ export class MixingWebpage extends PhononWebpage {
             // alloy eigenvectors are in the atom gauge: animate with the atomic phase
             phonon.addatomphase = true;
             phonon.reference_eigenvalues = pair.reference;
+            this.attachMixedVectors(phonon, data, x, massFraction);
 
             this.phonon = phonon;
             this.k = Math.min(this.k, phonon.kpoints.length - 1);
@@ -920,6 +921,89 @@ export class MixingWebpage extends PhononWebpage {
                     this.refreshMixing(false);
                 }
             }
+        }
+    }
+
+    attachMixedVectors(phonon, data, x, massFraction) {
+        /*
+        A mixture comes with its frequencies and mode weights only: the displacements
+        of every mode at every q-point took most of the memory of a large cell (about
+        1 GB for 192 sites). Those of the q-point shown are computed when it is shown
+        (about a second for the largest cells) and drawn when they arrive; meanwhile
+        the atoms stand still. The last few q-points are kept.
+        */
+        const KEEP = 4;
+        let natoms = data.natoms;
+        let nmodes = data.eigenvalues.length ? data.eigenvalues[0].length : 0;
+        let still = new Array(nmodes).fill(new Array(natoms).fill([[0, 0], [0, 0], [0, 0]]));
+        let ready = new Set();
+        let requested = new Set();
+        phonon.vec = data.vectors.map((modes, k) => {
+            if (modes && modes.length) {
+                ready.add(k);
+                return modes;
+            }
+            return still;
+        });
+        let mixer = this.mixer;
+        phonon.ensureQpointEigenvectors = (k) => {
+            if (ready.has(k)) {
+                return true;
+            }
+            if (requested.has(k) || !mixer || !mixer.vectors) {
+                return false;
+            }
+            requested.add(k);
+            mixer.vectors(x, massFraction, k).then((modes) => {
+                requested.delete(k);
+                if (this.phonon !== phonon) {
+                    return;
+                }
+                // unit norm per mode, as PhononJson.normalizeEigenvectors
+                modes.forEach((atoms) => {
+                    let norm = 0;
+                    atoms.forEach((axes) => axes.forEach((c) => { norm += c[0] * c[0] + c[1] * c[1]; }));
+                    if (norm > 0) {
+                        let scale = 1 / Math.sqrt(norm);
+                        atoms.forEach((axes) => axes.forEach((c) => { c[0] *= scale; c[1] *= scale; }));
+                    }
+                });
+                if (ready.size >= KEEP) {
+                    let oldest = ready.values().next().value;
+                    ready.delete(oldest);
+                    phonon.vec[oldest] = still;
+                }
+                phonon.vec[k] = modes;
+                ready.add(k);
+                if (this.k === k) {
+                    this.selectModeByBandIndex(this.k, this.n, false);
+                }
+            }).catch((error) => {
+                requested.delete(k);
+                if (!(error instanceof MixingCancelled)) {
+                    console.error(error);
+                }
+            });
+            return false;
+        };
+        phonon.ensureAllEigenvectors = () => false;
+        if (data.mode_weights) {
+            // in the order of the atom types in phonon.atom_numbers, as
+            // PhononHighcharts.ensureAtomTypeWeights builds it from the displacements
+            let numbers = data.mode_weights.atom_numbers;
+            let order = [];
+            phonon.atom_numbers.forEach((number) => {
+                if (!order.includes(number)) {
+                    order.push(number);
+                }
+            });
+            let index = order.map((number) => numbers.indexOf(number));
+            phonon.atomTypeWeightsCache = {
+                atomNumbers: order,
+                weights: data.mode_weights.weights.map((shares) => shares.map((share) => index.map((t) => share[t]))),
+            };
+            // the weights do not come from phonon.vec here: keep them
+            phonon.invalidateEigenvectorCaches = () => {};
         }
     }
 }

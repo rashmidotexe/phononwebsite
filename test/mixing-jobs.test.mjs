@@ -71,9 +71,42 @@ describe('mixing off the main thread', () => {
         let pair = await runner.setPair(RAWS, ENTRIES, [null, null], (done, total) => progress.push(done / total));
         assert.equal(pair.reference.length, pair.summary.nqpoints);
         assert.equal(progress[progress.length - 1], 1);
+        // the bands without displacements; those of one q-point on request
         let data = await runner.mix(0.3, 0.3);
         let sampled = samplePair(RAWS, ENTRIES, [null, null]);
-        assert.deepEqual(data, await computeMixedPhonon(sampled, 0.3, 0.3));
+        let full = await computeMixedPhonon(sampled, 0.3, 0.3);
+        assert.deepEqual(data.eigenvalues, full.eigenvalues);
+        assert.ok(data.vectors.every((modes) => modes.length === 0));
+        assert.deepEqual(await runner.vectors(0.3, 0.3, 2), full.vectors[2]);
         runner.dispose();
+    });
+
+    it('computes the bands without displacements, with the mode weights', async () => {
+        let sampled = samplePair(RAWS, ENTRIES, [null, null]);
+        let full = await computeMixedPhonon(sampled, 0.4, 0.4);
+        let bands = await computeMixedPhonon(sampled, 0.4, 0.4, { vectors: false });
+        assert.deepEqual(bands.eigenvalues, full.eigenvalues);
+        // the share of each atom type in every mode, as the plot takes it from the displacements
+        let numbers = bands.mode_weights.atom_numbers;
+        full.vectors.forEach((modes, k) => modes.forEach((atoms, n) => {
+            let totals = numbers.map(() => 0);
+            let all = 0;
+            atoms.forEach((axes, a) => {
+                let w = axes.reduce((sum, c) => sum + c[0] * c[0] + c[1] * c[1], 0);
+                totals[numbers.indexOf(full.atom_numbers[a])] += w;
+                all += w;
+            });
+            totals.forEach((w, t) => assert.ok(Math.abs(w / all - bands.mode_weights.weights[k][n][t]) < 1e-12));
+        }));
+        // one q-point: the same displacements as the full computation
+        let k = Math.floor(sampled.qpoints.length / 2);
+        let one = await computeMixedPhonon(sampled, 0.4, 0.4, { vectors: k });
+        assert.deepEqual(one.vectors[k], full.vectors[k]);
+        assert.deepEqual(one.eigenvalues[k], full.eigenvalues[k]);
+        // what the worker sends of the bands: no displacements, the weights as a typed array
+        let packed = packMixedData(bands);
+        assert.equal(packed.vectors.length, 0);
+        assert.equal(packed.weights.length, bands.eigenvalues.length * bands.eigenvalues[0].length * numbers.length);
+        assert.deepEqual(unpackMixedData(structuredClone(packed)), bands);
     });
 });

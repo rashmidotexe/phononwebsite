@@ -27,7 +27,14 @@ export async function initEigenWasmSolver() {
     return modulePromise;
 }
 
-export async function solveComplexHermitianWithEigenWasm(matrixReal, matrixImag) {
+export async function solveComplexHermitianWithEigenWasm(matrixReal, matrixImag, options = {}) {
+    /*
+    eigenvalues and eigenvectors of a hermitian matrix given as its real and
+    imaginary parts. options.vectors: 'nested' (default) vectors[mode][row] = [re, im];
+    'flat' one Float64Array, (mode size + row) 2 + (0: re, 1: im); 'none' no vectors
+    (they are still computed by the solver, but not copied out)
+    */
+    let vectorsMode = options.vectors || 'nested';
     let module = await initEigenWasmSolver();
     let size = matrixReal.length;
     if (!size) {
@@ -58,6 +65,16 @@ export async function solveComplexHermitianWithEigenWasm(matrixReal, matrixImag)
         let values = [];
         for (let modeIndex = 0; modeIndex < size; modeIndex++) {
             values.push(module.getValue(valuesPtr + modeIndex * 8, 'double'));
+        }
+        if (vectorsMode === 'none') {
+            return { values: values, vectors: null };
+        }
+        if (vectorsMode === 'flat') {
+            let flat = new Float64Array(2 * size * size);
+            for (let i = 0; i < flat.length; i++) {
+                flat[i] = module.getValue(vectorsPtr + 8 * i, 'double');
+            }
+            return { values: values, vectors: flat };
         }
         let vectors = [];
         for (let modeIndex = 0; modeIndex < size; modeIndex++) {

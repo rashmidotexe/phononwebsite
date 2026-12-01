@@ -5031,12 +5031,112 @@ function eigenvalueToCm1(value) {
     return value < 0 ? -magnitude : magnitude;
 }
 
-async function diagonalize(matrix) {
-    let solution = await solveComplexHermitianWithEigenWasm(matrix.real, matrix.imag);
+async function diagonalize(matrix, vectors = 'nested') {
+    let solution = await solveComplexHermitianWithEigenWasm(matrix.real, matrix.imag, { vectors: vectors });
     return {
         frequencies: solution.values.map(eigenvalueToCm1),
         vectors: solution.vectors,
     };
+}
+
+async function solveAlongPath(qpoints, build, correctionFor, options, displace, groups) {
+    /*
+    the frequencies, displacements and atom-type weights of a mixture along the path,
+    one q-point at a time (only one D(q) is kept at once, two with the acoustic
+    correction):
+        build(k)              D(q_k), mass-weighted
+        correctionFor(D(G))   correct(D, q) from the uncorrected D(Gamma), or null
+        displace(re, im, a)   the displacement [re, im] of atom a for a component of
+                              a mass-weighted eigenvector
+        groups[a]             the atom type (index) of atom a, for the weights
+    options.vectors: true or left out, the displacements at every q-point; false,
+    none (the band plot: frequencies and weights only, a fraction of the memory);
+    a q index k, only that q-point (its frequencies and displacements; the other
+    entries left empty). weights[k][n][t]: the share of atom type t in mode n.
+    */
+    let only = typeof options.vectors === 'number' ? options.vectors : -1;
+    let keepVectors = only >= 0 || options.vectors === undefined || options.vectors === true;
+    let nq = qpoints.length;
+    let indices = only >= 0 ? [only] : qpoints.map((_, k) => k);
+    let report = progressReporter(options, 2 * indices.length);
+    let gamma = qpoints.findIndex((q) => isGamma(q));
+    let gammaMatrix = null;
+    let correct = null;
+    if (correctionFor && gamma >= 0) {
+        gammaMatrix = build(gamma);
+        correct = correctionFor(gammaMatrix);
+    }
+    let ngroups = groups.reduce((most, t) => Math.max(most, t + 1), 0);
+    let eigenvalues = qpoints.map(() => []);
+    let vectors = qpoints.map(() => []);
+    let weights = only >= 0 ? null : [];
+    for (let i = 0; i < indices.length; i++) {
+        let k = indices[i];
+        let matrix = k === gamma && gammaMatrix ? gammaMatrix : build(k);
+        if (k === gamma) {
+            gammaMatrix = null;
+        }
+        if (correct) {
+            correct(matrix, qpoints[k]);
+        }
+        await report(2 * i + 1);
+        let solution = await diagonalize(matrix, 'flat');
+        matrix = null;
+        eigenvalues[k] = solution.frequencies;
+        let flat = solution.vectors;
+        let size = solution.frequencies.length;
+        let natoms = size / 3;
+        let modes = keepVectors ? new Array(size) : null;
+        let shares = weights ? new Array(size) : null;
+        for (let n = 0; n < size; n++) {
+            let atoms = keepVectors ? new Array(natoms) : null;
+            let totals = weights ? new Array(ngroups).fill(0) : null;
+            let all = 0;
+            for (let a = 0; a < natoms; a++) {
+                let axes = [0, 1, 2].map((d) => {
+                    let offset = 2 * (n * size + 3 * a + d);
+                    return displace(flat[offset], flat[offset + 1], a);
+                });
+                if (atoms) {
+                    atoms[a] = axes;
+                }
+                if (totals) {
+                    let w = axes.reduce((sum, c) => sum + c[0] * c[0] + c[1] * c[1], 0);
+                    totals[groups[a]] += w;
+                    all += w;
+                }
+            }
+            if (modes) {
+                modes[n] = atoms;
+            }
+            if (shares) {
+                shares[n] = all > 0 ? totals.map((w) => w / all) : totals;
+            }
+        }
+        if (modes) {
+            vectors[k] = modes;
+        }
+        if (weights) {
+            weights[k] = shares;
+        }
+        await report(2 * i + 2);
+    }
+    return { eigenvalues: eigenvalues, vectors: vectors, weights: weights };
+}
+
+function atomTypeGroups(atomTypes) {
+    // the atom types in order of first appearance, and the type index of every atom
+    let numbers = [];
+    let groups = atomTypes.map((type) => {
+        let number = atomic_data.atomic_number[type];
+        let t = numbers.indexOf(number);
+        if (t < 0) {
+            numbers.push(number);
+            t = numbers.length - 1;
+        }
+        return t;
+    });
+    return { numbers: numbers, groups: groups };
 }
 
 function progressReporter(options, total) {
@@ -5052,7 +5152,7 @@ export async function computeReferenceEigenvalues(sampled, options = {}) {
     let report = progressReporter(options, sampled.qpoints.length);
     let eigenvalues = [];
     for (let k = 0; k < sampled.qpoints.length; k++) {
-        eigenvalues.push((await diagonalize(sampled.matrices1[k])).frequencies);
+        eigenvalues.push((await diagonalize(sampled.matrices1[k], 'none')).frequencies);
         await report(k + 1);
     }
     return eigenvalues;
@@ -5272,9 +5372,9 @@ export function buildNacPayload(born, dielectric, unitConversion, lattice, masse
     };
 }
 
-function imposeAcousticSumRule(matrices, qpoints, masses, positionsRed, lattice = null) {
+function acousticSumRuleCorrection(gammaMatrix, masses, positionsRed, lattice = null) {
     /*
-    Remove the residual acoustic-sum-rule violation of the mixed crystal.
+    correct(matrix, q): removes the residual acoustic-sum-rule violation of the mixed crystal.
 
     phonopy keeps the hermitian part of its dipole-dipole q = 0 correction, so for
     non-symmetric Born tensors that term carries a small sum-rule violation which
@@ -5289,19 +5389,16 @@ function imposeAcousticSumRule(matrices, qpoints, masses, positionsRed, lattice 
     exp(2 pi i q.(tau_j - tau_i)) in the atom gauge, at every q. With `lattice`, on
     the shortest vector from i to j instead (averaged over equally short images), so
     that it does not depend on which lattice copy of each atom the positions name
-    (a mixture of two structures, computeUnionMixedPhonon).
+    (a mixture of two structures, computeUnionMixedPhonon). The row sums come from
+    D(Gamma) before it is corrected (gammaMatrix).
     */
-    let gamma = qpoints.findIndex((q) => isGamma(q));
-    if (gamma < 0) {
-        return;
-    }
     let n = masses.length;
     let rowSums = [];
     for (let i = 0; i < n; i++) {
         rowSums.push([0, 1, 2].map((a) => [0, 1, 2].map((b) => {
             let sum = 0;
             for (let j = 0; j < n; j++) {
-                sum += Math.sqrt(masses[i] * masses[j]) * matrices[gamma].real[i * 3 + a][j * 3 + b];
+                sum += Math.sqrt(masses[i] * masses[j]) * gammaMatrix.real[i * 3 + a][j * 3 + b];
             }
             return sum;
         })));
@@ -5309,8 +5406,18 @@ function imposeAcousticSumRule(matrices, qpoints, masses, positionsRed, lattice 
     let total = [0, 1, 2].map((a) => [0, 1, 2].map((b) => rowSums.reduce((s, r) => s + r[a][b], 0)));
     let delta = (i, j, a, b) => (rowSums[i][a][b] + rowSums[j][b][a]) / n - total[a][b] / (n * n);
 
-    // the lattice vectors to add to tau_j - tau_i: none, or the shortest images
+    // the lattice vectors to add to tau_j - tau_i: none, or the shortest images.
+    // A skewed cell (the Hermite form of a common supercell) can put the shortest
+    // image a few cells away from the rounded difference: 7^3 shifts are tried for
+    // each of the N^2 pairs (12 million for 192 sites), so with plain numbers
     let images = [];
+    let cartesianOf = (u0, u1, u2, out) => {
+        for (let k = 0; k < 3; k++) {
+            out[k] = u0 * lattice[0][k] + u1 * lattice[1][k] + u2 * lattice[2][k];
+        }
+        return out[0] * out[0] + out[1] * out[1] + out[2] * out[2];
+    };
+    let scratch = [0, 0, 0];
     for (let i = 0; i < n; i++) {
         images.push([]);
         for (let j = 0; j < n; j++) {
@@ -5318,26 +5425,38 @@ function imposeAcousticSumRule(matrices, qpoints, masses, positionsRed, lattice 
                 images[i].push([[0, 0, 0]]);
                 continue;
             }
-            let d = positionsRed[j].map((v, k) => v - positionsRed[i][k]);
-            let base = d.map((v) => -Math.round(v));
-            // a skewed cell (the Hermite form of a common supercell) can put the
-            // shortest image a few cells away from the rounded difference
-            let candidates = [];
+            let d0 = positionsRed[j][0] - positionsRed[i][0];
+            let d1 = positionsRed[j][1] - positionsRed[i][1];
+            let d2 = positionsRed[j][2] - positionsRed[i][2];
+            let b0 = -Math.round(d0);
+            let b1 = -Math.round(d1);
+            let b2 = -Math.round(d2);
+            let shortest = Infinity;
             for (let n0 = -3; n0 <= 3; n0++) {
                 for (let n1 = -3; n1 <= 3; n1++) {
                     for (let n2 = -3; n2 <= 3; n2++) {
-                        let shift = [base[0] + n0, base[1] + n1, base[2] + n2];
-                        let cartesian = rowTimesMatrix(d.map((v, k) => v + shift[k]), lattice);
-                        candidates.push({ shift: shift, length: mat.vec_dot(cartesian, cartesian) });
+                        let length = cartesianOf(d0 + (b0 + n0), d1 + (b1 + n1), d2 + (b2 + n2), scratch);
+                        if (length < shortest) {
+                            shortest = length;
+                        }
                     }
                 }
             }
-            let shortest = Math.min.apply(null, candidates.map((c) => c.length));
-            images[i].push(candidates.filter((c) => c.length < shortest * (1 + 1e-6) + 1e-12).map((c) => c.shift));
+            let limit = shortest * (1 + 1e-6) + 1e-12;
+            let found = [];
+            for (let n0 = -3; n0 <= 3; n0++) {
+                for (let n1 = -3; n1 <= 3; n1++) {
+                    for (let n2 = -3; n2 <= 3; n2++) {
+                        if (cartesianOf(d0 + (b0 + n0), d1 + (b1 + n1), d2 + (b2 + n2), scratch) < limit) {
+                            found.push([b0 + n0, b1 + n1, b2 + n2]);
+                        }
+                    }
+                }
+            }
+            images[i].push(found);
         }
     }
-    for (let k = 0; k < qpoints.length; k++) {
-        let q = qpoints[k];
+    return (matrix, q) => {
         for (let i = 0; i < n; i++) {
             for (let j = 0; j < n; j++) {
                 let cos = 0;
@@ -5355,13 +5474,13 @@ function imposeAcousticSumRule(matrices, qpoints, masses, positionsRed, lattice 
                 for (let a = 0; a < 3; a++) {
                     for (let b = 0; b < 3; b++) {
                         let value = delta(i, j, a, b) * scale;
-                        matrices[k].real[i * 3 + a][j * 3 + b] -= value * cos;
-                        matrices[k].imag[i * 3 + a][j * 3 + b] -= value * sin;
+                        matrix.real[i * 3 + a][j * 3 + b] -= value * cos;
+                        matrix.imag[i * 3 + a][j * 3 + b] -= value * sin;
                     }
                 }
             }
         }
-    }
+    };
 }
 
 function endpointLattice(endpoint) {
@@ -5581,12 +5700,15 @@ export async function computeMixedPhonon(sampled, x, massFraction = x, options =
     force constants, so any choice keeps the acoustic sum rule.
 
     options.progress(done, total) is awaited after each q-point is set up and after
-    each is diagonalized (total = 2 nq).
+    each is diagonalized (total = 2 nq, 2 with a single q-point).
+
+    options.vectors (see solveAlongPath): the displacements at every q-point (left
+    out), none (false: the bands of the page, with mode_weights), or those of one
+    q index only.
     */
     if (sampled.union) {
         return computeUnionMixedPhonon(sampled, x, massFraction, options);
     }
-    let report = progressReporter(options, 2 * sampled.qpoints.length);
     let endpoint1 = sampled.endpoint1;
     let endpoint2 = sampled.endpoint2;
     let natoms = endpoint1.siteTypes.length;
@@ -5638,8 +5760,7 @@ export async function computeMixedPhonon(sampled, x, massFraction = x, options =
     let gauge1 = (matrix, q) => changeGauge(matrix, q, positions1, positionsRed);
     let gauge2 = (matrix, q) => changeGauge(matrix, q, positions2, positionsRed);
 
-    let matrices = [];
-    for (let k = 0; k < sampled.qpoints.length; k++) {
+    let build = (k) => {
         let q = sampled.qpoints[k];
         if (nacPayload) {
             // mixed short-range force constants + dipole-dipole term of the mixed crystal
@@ -5650,55 +5771,29 @@ export async function computeMixedPhonon(sampled, x, massFraction = x, options =
             );
             // the full Ewald sum, matching what was subtracted from the end-members
             addGonzeDipoleDipole(nacPayload, q, sampled.qDirections[k], matrix, frequencyFactorSq);
-            matrices.push(matrix);
-        } else {
-            matrices.push(mixForceConstantMatrices(
-                gauge1(sampled.matrices1[k], q), endpoint1.siteMasses,
-                gauge2(sampled.matrices2[k], q), endpoint2.siteMasses,
-                masses, x
-            ));
+            return matrix;
         }
-        await report(k + 1);
-    }
-    if (x !== 0 && x !== 1) {
-        // a pure end-member is drawn as it is (a file's own residual, e.g. the 0.02 cm^-1
-        // of the QE Zn2Mo3O8, is not the mixture's)
-        imposeAcousticSumRule(matrices, sampled.qpoints, masses, positionsRed);
-    }
+        return mixForceConstantMatrices(
+            gauge1(sampled.matrices1[k], q), endpoint1.siteMasses,
+            gauge2(sampled.matrices2[k], q), endpoint2.siteMasses,
+            masses, x
+        );
+    };
+    // a pure end-member is drawn as it is (a file's own residual, e.g. the 0.02 cm^-1
+    // of the QE Zn2Mo3O8, is not the mixture's)
+    let correctionFor = x !== 0 && x !== 1
+        ? (gammaMatrix) => acousticSumRuleCorrection(gammaMatrix, masses, positionsRed)
+        : null;
 
-    let eigenvalues = [];
-    let vectors = [];
-    for (let k = 0; k < sampled.qpoints.length; k++) {
-        let solution = await diagonalize(matrices[k]);
-        matrices[k] = null;
-        eigenvalues.push(solution.frequencies);
-
-        // mass-weighted eigenvectors -> displacements with the mixed site masses
-        let modes = [];
-        for (let n = 0; n < solution.vectors.length; n++) {
-            let vector = solution.vectors[n];
-            let atoms = [];
-            for (let a = 0; a < natoms; a++) {
-                let invSqrtMass = 1 / Math.sqrt(masses[a]);
-                atoms.push([0, 1, 2].map((d) => [
-                    vector[a * 3 + d][0] * invSqrtMass,
-                    vector[a * 3 + d][1] * invSqrtMass,
-                ]));
-            }
-            modes.push(atoms);
-        }
-        vectors.push(modes);
-        await report(sampled.qpoints.length + k + 1);
-    }
-
-    // displacements in the convention of the files (PhononDB 'avg-mass-normalized':
-    // e_i sqrt(<m> / m_i)), so the mixture is drawn like material 1 on its own
+    // mass-weighted eigenvectors -> displacements with the mixed site masses, in the
+    // convention of the files (PhononDB 'avg-mass-normalized': e_i sqrt(<m> / m_i)),
+    // so the mixture is drawn like material 1 on its own
     let averageMass = masses.reduce((sum, mass) => sum + mass, 0) / natoms;
     let amplitude = Math.sqrt(averageMass);
-    vectors.forEach((modes) => modes.forEach((atoms) => atoms.forEach((axes) => axes.forEach((component) => {
-        component[0] *= amplitude;
-        component[1] *= amplitude;
-    }))));
+    let invSqrtMasses = masses.map((mass) => 1 / Math.sqrt(mass));
+    let displace = (re, im, a) => [re * invSqrtMasses[a] * amplitude, im * invSqrtMasses[a] * amplitude];
+    let types = atomTypeGroups(atomTypes);
+    let { eigenvalues, vectors, weights } = await solveAlongPath(sampled.qpoints, build, correctionFor, options, displace, types.groups);
 
     let data = {
         name: utils.get_formula(atomTypes),
@@ -5722,6 +5817,8 @@ export async function computeMixedPhonon(sampled, x, massFraction = x, options =
         // 'recomputed': dipole-dipole term from mixed Born charges and dielectric tensor
         // 'interpolated': the long-range term is mixed along with the force constants
         nac_mode: sampled.recomputeNac ? 'recomputed' : 'interpolated',
+        // the share of each atom type in every mode (for the mode weights of the plot)
+        mode_weights: weights ? { atom_numbers: types.numbers, weights: weights } : null,
     };
     return presentInFileFrame(data, endpoint1);
 }
@@ -5806,9 +5903,7 @@ async function computeUnionMixedPhonon(sampled, x, massFraction, options = {}) {
     }
     let factorSq = recompute ? endpoint1.frequencyFactor * endpoint1.frequencyFactor : 1;
 
-    let report = progressReporter(options, 2 * sampled.qpoints.length);
-    let matrices = [];
-    for (let k = 0; k < sampled.qpoints.length; k++) {
+    let build = (k) => {
         let q = sampled.qpoints[k];
         let d1 = changeGauge(recompute ? sampled.shortRange1[k] : sampled.matrices1[k], q, from1, to1);
         let d2 = changeGauge(recompute ? sampled.shortRange2[k] : sampled.matrices2[k], q, from2, to2);
@@ -5836,28 +5931,17 @@ async function computeUnionMixedPhonon(sampled, x, massFraction, options = {}) {
         if (nacPayload) {
             addGonzeDipoleDipole(nacPayload, q, sampled.qDirections[k], out, factorSq);
         }
-        matrices.push(out);
-        await report(k + 1);
-    }
-    if (x !== 0 && x !== 1) {
-        imposeAcousticSumRule(matrices, sampled.qpoints, activeMasses, activePositions, lattice);
-    }
+        return out;
+    };
+    let correctionFor = x !== 0 && x !== 1
+        ? (gammaMatrix) => acousticSumRuleCorrection(gammaMatrix, activeMasses, activePositions, lattice)
+        : null;
 
     let averageMass = activeMasses.reduce((sum, mass) => sum + mass, 0) / natoms;
     let amplitude = Math.sqrt(averageMass);
-    let eigenvalues = [];
-    let vectors = [];
-    for (let k = 0; k < sampled.qpoints.length; k++) {
-        let solution = await diagonalize(matrices[k]);
-        matrices[k] = null;
-        eigenvalues.push(solution.frequencies);
-        // displacements, in the convention of the files (see computeMixedPhonon)
-        vectors.push(solution.vectors.map((vector) => activeMasses.map((mass, a) => [0, 1, 2].map((d) => [
-            vector[a * 3 + d][0] * amplitude / Math.sqrt(mass),
-            vector[a * 3 + d][1] * amplitude / Math.sqrt(mass),
-        ]))));
-        await report(sampled.qpoints.length + k + 1);
-    }
+    // displacements, in the convention of the files (see computeMixedPhonon)
+    let sqrtMasses = activeMasses.map((mass) => Math.sqrt(mass));
+    let displace = (re, im, a) => [re * amplitude / sqrtMasses[a], im * amplitude / sqrtMasses[a]];
     // the species drawn on a site: the one there, on a site both fill the majority one
     let atomTypes = active.map((s) => {
         let i1 = map1[s];
@@ -5867,6 +5951,8 @@ async function computeUnionMixedPhonon(sampled, x, massFraction, options = {}) {
         }
         return endpoint2.siteTypes[i2];
     });
+    let types = atomTypeGroups(atomTypes);
+    let { eigenvalues, vectors, weights } = await solveAlongPath(sampled.qpoints, build, correctionFor, options, displace, types.groups);
     let data = {
         name: utils.get_formula(atomTypes),
         natoms: natoms,
@@ -5891,6 +5977,7 @@ async function computeUnionMixedPhonon(sampled, x, massFraction, options = {}) {
         site_index: active,
         // sites filled in only one of the two materials at this x
         vacancy_sites: active.filter((s) => map1[s] < 0 || map2[s] < 0).length,
+        mode_weights: weights ? { atom_numbers: types.numbers, weights: weights } : null,
     };
     return presentInFileFrame(data, endpoint1);
 }
