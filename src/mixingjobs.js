@@ -69,12 +69,14 @@ export async function preparePair(raws, entries, dielectrics, options = {}, onPr
     /*
     the sampled pair, its summary and the bands drawn as the reference.
     options.coupling ({ shell, factor }) scales the force constants of one
-    neighbour shell in both materials. options.single: material 1 alone (given as
-    both materials, shown at x = 0), with its unscaled bands as the reference.
+    neighbour shell in both materials; the reference is then material 1 with its
+    force constants unchanged, so that the change shows against it (scaled with
+    the rest, it would rescale the frequency axis and hide it). options.single:
+    material 1 alone, given as both materials and shown at x = 0.
     */
     let coupling = options.coupling && options.coupling.factor !== 1 ? options.coupling : null;
     let sampled = samplePair(raws, entries, dielectrics, coupling);
-    let referencePair = options.single && coupling ? samplePair(raws, entries, dielectrics, null) : sampled;
+    let referencePair = coupling ? samplePair(raws, entries, dielectrics, null) : sampled;
     let reference = await computeReferenceEigenvalues(referencePair, {
         progress: (done, total) => onProgress && onProgress(done, total),
     });

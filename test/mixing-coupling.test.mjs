@@ -72,17 +72,20 @@ describe('neighbour coupling: force constants of one shell scaled', () => {
         }
     });
 
-    it('scales both materials of a mixture; x = 0 is the scaled material 1', async () => {
+    it('scales both materials of a mixture; x = 0 is the scaled material 1, the reference unscaled', async () => {
         let coupling = { shell: 1, factor: 0.6 };
         let pair = await preparePair([read(ALN), read(GAP)], ENTRIES, [null, null], { coupling: coupling });
-        let alone = await preparePair([read(ALN), read(ALN)], ENTRIES, [null, null], { coupling: coupling });
+        let plain = await preparePair([read(ALN), read(GAP)], ENTRIES, [null, null], {});
+        let alone = await preparePair([read(ALN), read(ALN)], ENTRIES, [null, null], { single: true, coupling: coupling });
         let end = await computeMixedPhonon(pair.sampled, 0);
+        let endAlone = await computeMixedPhonon(alone.sampled, 0);
         let mid = await computeMixedPhonon(pair.sampled, 0.5);
         // (the acoustic modes at Gamma carry about 1e-5 cm-1 of rounding)
-        assert.ok(largestDifference(end.eigenvalues, pair.reference) < 1e-3);
+        assert.ok(largestDifference(end.eigenvalues, endAlone.eigenvalues) < 1e-3);
         assert.ok(acoustic(mid, pair.sampled) < 0.05, 'acoustic ' + acoustic(mid, pair.sampled));
-        // the reference of a mixture: material 1 with the same coupling
-        let topAlone = Math.max(...alone.reference.flat());
-        assert.ok(Math.abs(Math.max(...pair.reference.flat()) - topAlone) < 1e-6);
+        // the reference: material 1 with its force constants unchanged, so the
+        // frequency axis keeps its range and the change shows
+        assert.ok(largestDifference(pair.reference, plain.reference) < 1e-9);
+        assert.ok(Math.max(...end.eigenvalues.flat()) < Math.max(...pair.reference.flat()) - 50);
     });
 });

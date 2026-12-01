@@ -353,7 +353,7 @@ export class MixingWebpage extends PhononWebpage {
                 coupling.factor.toFixed(2) + (this.material2 ? " in both materials" : "") +
                 ", and each atom's on-site term is adjusted so that the acoustic modes stay at zero at Γ. " +
                 "The long-range dipole-dipole term is not scaled. " +
-                (this.material2 ? "" : "The dotted lines are the bands with the force constants unchanged. ");
+                "The dotted lines are the bands of " + this.material1.name + " with its force constants unchanged. ";
         }
         this.dom_mixing_note.text(note);
     }
