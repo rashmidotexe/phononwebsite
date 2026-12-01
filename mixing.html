@@ -41,13 +41,13 @@
             border: 1px solid #b6c2cf;
             border-radius: 0.4rem;
         }
-        #character_range, #mass_range {
+        #character_range, #mass_range, #coupling_range {
             width: 100%;
         }
-        #mass_range:disabled {
+        #mass_range:disabled, #coupling_range:disabled, #coupling_shell:disabled {
             opacity: 0.4;
         }
-        #mass_toggle_label, #mass_value {
+        #mass_toggle_label, #mass_value, #coupling_value {
             display: block;
             font-size: 0.9em;
         }
@@ -99,6 +99,15 @@
                     <label id="mass_toggle_label"><input id="mass_toggle" type="checkbox"> Tune mass separately</label>
                     <input id="mass_range" type="range" min="0" max="100" step="1" value="0" disabled>
                     <div id="mass_value"></div>
+
+                    <h3>Neighbour coupling %:</h3>
+                    <select id="coupling_shell">
+                        <option value="1">Nearest neighbours</option>
+                        <option value="2">Second neighbours</option>
+                        <option value="3">Third neighbours</option>
+                    </select>
+                    <input id="coupling_range" type="range" min="0" max="200" step="5" value="100">
+                    <div id="coupling_value"></div>
                 </div>
 
                 <div id="options-list">

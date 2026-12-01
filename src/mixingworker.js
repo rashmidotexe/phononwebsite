@@ -2,7 +2,7 @@
 Worker of the mixing page (see mixingjobs.js). It holds one sampled pair and
 answers:
 
-    { id, type: 'pair', raws, entries, dielectrics } -> { type: 'pair', result: { summary, reference } }
+    { id, type: 'pair', raws, entries, dielectrics, options } -> { type: 'pair', result: { summary, reference } }
     { id, type: 'mix', x, massFraction }              -> { type: 'mix', packed }
                                                          (the bands: frequencies and mode weights)
     { id, type: 'vectors', x, massFraction, k, after } -> { type: 'vectors', flat, nmodes, natoms }
@@ -14,8 +14,8 @@ with { type: 'progress', done, total } along the way, { type: 'error', message }
 on failure and { type: 'cancelled' } for a step that was stopped. A long step
 pauses about every 0.1 s, so that a cancel (or a newer step) is read in time.
 */
-import { computeMixedPhonon, computeReferenceEigenvalues } from './mixingphonons.js';
-import { MixingCancelled, packMixedData, packModes, samplePair, summarizePair } from './mixingjobs.js';
+import { computeMixedPhonon } from './mixingphonons.js';
+import { MixingCancelled, packMixedData, packModes, preparePair } from './mixingjobs.js';
 
 const PAUSE_MS = 100;
 
@@ -58,10 +58,10 @@ function fail(id, error) {
 
 async function setPair(message) {
     sampled = null;
-    let pair = samplePair(message.raws, message.entries, message.dielectrics);
-    let reference = await computeReferenceEigenvalues(pair, { progress: progressFor(message.id, false) });
-    sampled = pair;
-    self.postMessage({ id: message.id, type: 'pair', result: { summary: summarizePair(pair), reference: reference } });
+    let pair = await preparePair(message.raws, message.entries, message.dielectrics, message.options || {},
+        progressFor(message.id, false));
+    sampled = pair.sampled;
+    self.postMessage({ id: message.id, type: 'pair', result: { summary: pair.summary, reference: pair.reference } });
 }
 
 async function mix(message) {

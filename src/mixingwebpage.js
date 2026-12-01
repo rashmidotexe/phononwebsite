@@ -8,6 +8,7 @@ import {
     getWorldMixing,
 } from './mixingphonons.js';
 import { createMixingRunner, MixingCancelled } from './mixingjobs.js';
+import { getNeighbourShells } from './dynamicalmatrix.js';
 import { loadMaterialsProjectDielectric } from './mpdielectric.js';
 import * as utils from './utils.js';
 
@@ -166,6 +167,9 @@ export class MixingWebpage extends PhononWebpage {
         // slider moved meanwhile (the step to run next uses the latest values)
         this.mixRunning = null;
         this.mixAgain = false;
+        // the force constants of one neighbour shell (1: nearest) times factor, in
+        // both materials (dynamicalmatrix.js); factor 1 leaves them as they are
+        this.coupling = { shell: 1, factor: 1 };
     }
 
     setMaterial2List(dom_mat2, dom_note) { this.dom_mat2 = dom_mat2; this.dom_mat2_note = dom_note; }
@@ -178,6 +182,125 @@ export class MixingWebpage extends PhononWebpage {
     }
 
     setMixingNote(dom_note) { this.dom_mixing_note = dom_note; }
+
+    setCouplingInput(dom_shell, dom_range, dom_value) {
+        /*
+        neighbour coupling: the shell and the factor (percent) its force constants are
+        multiplied by. The label follows the slider; the bands are recomputed when it
+        is released, since a new factor means sampling the pair again
+        */
+        this.dom_coupling_range = dom_range;
+        this.dom_coupling_shell = dom_shell;
+        this.dom_coupling_value = dom_value;
+        let read = () => ({ shell: Number(dom_shell.val()) || 1, factor: Number(dom_range.val()) / 100 });
+        let apply = () => {
+            let coupling = read();
+            if (coupling.shell === this.coupling.shell && coupling.factor === this.coupling.factor) {
+                return;
+            }
+            this.coupling = coupling;
+            this.updateCouplingLabel();
+            this.refreshMixing(true);
+        };
+        dom_range.on('input', () => {
+            this.updateCouplingLabel(read());
+        });
+        dom_range.on('change', apply);
+        dom_shell.on('change', apply);
+        this.coupling = read();
+        this.updateCouplingLabel();
+    }
+
+    materialHasForceConstants(url) {
+        let material = url ? this.findMaterial(url) : null;
+        return !!material && (material.source === "phonondb" || material.source === "zumba");
+    }
+
+    couplingAvailable() {
+        // only force constants can be scaled shell by shell (not a Materials Project file)
+        return !!this.material1 && this.materialHasForceConstants(this.material1.url) &&
+            (!this.material2 || this.materialHasForceConstants(this.material2.url));
+    }
+
+    getCoupling() {
+        // the coupling to apply, null when the force constants stay as they are
+        return this.coupling.factor !== 1 && this.couplingAvailable() ? this.coupling : null;
+    }
+
+    pairKey() {
+        // the sampled pair: both materials and the coupling (material 1 alone: "self")
+        let coupling = this.getCoupling();
+        return this.material1.url + "::" + (this.material2 ? this.material2.url : "self") +
+            (coupling ? "::" + coupling.shell + ":" + coupling.factor : "");
+    }
+
+    async loadCouplingShells(urls) {
+        // the neighbour shells of each material, from its force constants
+        let key = urls.join("::");
+        if (this.couplingShellsLoading === key) {
+            return;
+        }
+        this.couplingShellsLoading = key;
+        try {
+            let raws = await Promise.all(urls.map((url) => this.getRawJson(url)));
+            let shells = raws.map((raw) => {
+                let payload = raw.dynamical_matrix;
+                if (!payload || !payload.force_constants_compact) {
+                    return null;
+                }
+                if (!payload.primitive_lattice) {
+                    payload.primitive_lattice = raw.lattice;
+                }
+                return getNeighbourShells(payload).shells;
+            });
+            this.couplingShells = { key: key, shells: shells };
+            this.updateCouplingLabel();
+        } catch (error) {
+            console.log("Neighbour shells unavailable:", error);
+        } finally {
+            if (this.couplingShellsLoading === key) {
+                this.couplingShellsLoading = null;
+            }
+        }
+    }
+
+    updateCouplingLabel(coupling = this.coupling) {
+        if (!this.dom_coupling_value) {
+            return;
+        }
+        let available = this.couplingAvailable();
+        if (this.dom_coupling_range) {
+            this.dom_coupling_range.prop('disabled', !available);
+            this.dom_coupling_shell.prop('disabled', !available);
+        }
+        if (this.material1 && !available) {
+            this.dom_coupling_value.html("needs force constants: available for PhononDB materials only");
+            return;
+        }
+        let percent = Math.round(coupling.factor * 100);
+        let shellName = ["nearest-neighbour", "second-neighbour", "third-neighbour"][coupling.shell - 1] || "shell " + coupling.shell;
+        let text = percent + " % of the " + shellName + " force constants";
+        // bond lengths of that shell in each material
+        let urls = [this.material1, this.material2].filter(Boolean).map((material) => material.url);
+        let known = this.couplingShells && this.couplingShells.key === urls.join("::") ? this.couplingShells.shells : null;
+        if (known) {
+            let lengths = known.map((shells, k) => {
+                let shell = shells && shells[coupling.shell - 1];
+                if (!shell) {
+                    return null;
+                }
+                let range = shell.max - shell.min < 0.005 ? shell.min.toFixed(2) : shell.min.toFixed(2) + "–" + shell.max.toFixed(2);
+                let name = k === 0 ? this.material1.name : this.material2.name;
+                return (urls.length > 1 ? utils.format_formula_html(name) + " " : "") + range + " Å";
+            }).filter(Boolean);
+            if (lengths.length) {
+                text += " (" + lengths.join(", ") + ")";
+            }
+        } else if (available && this.material1) {
+            this.loadCouplingShells(urls);
+        }
+        this.dom_coupling_value.html(text);
+    }
 
     updateMixingNote(nacMode, sampled = null) {
         if (!this.dom_mixing_note) {
@@ -222,6 +345,15 @@ export class MixingWebpage extends PhononWebpage {
                 ? "LO–TO splitting interpolated: no Born charges in the PhononDB file of " +
                     phonondb.map((endpoint) => endpoint.name).join(" and ") + "."
                 : "LO–TO splitting interpolated: the Materials Project Born charges could not be loaded.");
+        }
+        let coupling = sampled ? this.getCoupling() : null;
+        if (coupling) {
+            note += (note && !note.endsWith(" ") ? " " : "") +
+                "The force constants between atoms of the chosen neighbour shell are multiplied by " +
+                coupling.factor.toFixed(2) + (this.material2 ? " in both materials" : "") +
+                ", and each atom's on-site term is adjusted so that the acoustic modes stay at zero at Γ. " +
+                "The long-range dipole-dipole term is not scaled. " +
+                (this.material2 ? "" : "The dotted lines are the bands with the force constants unchanged. ");
         }
         this.dom_mixing_note.text(note);
     }
@@ -291,7 +423,7 @@ export class MixingWebpage extends PhononWebpage {
             return;
         }
         let percent = Math.round(this.getMassFraction() * 100);
-        let pair = this.pairCache && this.material2 && this.pairCache.key === this.material1.url + "::" + this.material2.url
+        let pair = this.pairCache && this.material2 && this.pairCache.key === this.pairKey()
             ? this.pairCache.sampled
             : null;
         if (!pair) {
@@ -425,6 +557,8 @@ export class MixingWebpage extends PhononWebpage {
         }
         this.markSelectedMaterials();
         this.renderMaterial2Menu();
+        // whether material 1 has force constants is known once the list is in
+        this.updateCouplingLabel();
     }
 
     getMenuMaterials() {
@@ -731,20 +865,23 @@ export class MixingWebpage extends PhononWebpage {
         the summary of the pair (summarizePair) and the bands of material 1; the
         pair itself (its dynamical matrices on the common path) stays in the worker
         */
-        let key = this.material1.url + "::" + this.material2.url;
+        let key = this.pairKey();
         if (this.pairCache && this.pairCache.key === key) {
             return this.pairCache;
         }
-        let raws = await Promise.all([this.getRawJson(this.material1.url), this.getRawJson(this.material2.url)]);
+        // material 1 alone with a scaled coupling: given as both materials, shown at x = 0
+        let material2 = this.material2 || this.material1;
+        let raws = await Promise.all([this.getRawJson(this.material1.url), this.getRawJson(material2.url)]);
         let dielectric1 = await this.getMaterialsProjectDielectric(this.material1.url, raws[0]);
-        let dielectric2 = await this.getMaterialsProjectDielectric(this.material2.url, raws[1]);
+        let dielectric2 = await this.getMaterialsProjectDielectric(material2.url, raws[1]);
         // the list entries (with the family: a file-frame family like the Zumba Zn2Mo3O8
         // cannot be recognised from the cell alone)
         let entry1 = Object.assign({}, this.findMaterial(this.material1.url), { name: this.material1.name });
-        let entry2 = Object.assign({}, this.findMaterial(this.material2.url), { name: this.material2.name });
-        if (key !== this.material1.url + "::" + this.material2.url) {
+        let entry2 = Object.assign({}, this.findMaterial(material2.url), { name: material2.name });
+        if (key !== this.pairKey()) {
             throw new MixingCancelled();
         }
+        let options = { coupling: this.getCoupling(), single: !this.material2 };
         // a new pair: a new worker (the previous one, and anything it still computes, goes)
         if (this.mixer) {
             this.mixer.dispose();
@@ -752,7 +889,7 @@ export class MixingWebpage extends PhononWebpage {
         this.pairCache = null;
         let mixer = createMixingRunner();
         this.mixer = mixer;
-        let result = await mixer.setPair(raws, [entry1, entry2], [dielectric1, dielectric2], onProgress);
+        let result = await mixer.setPair(raws, [entry1, entry2], [dielectric1, dielectric2], options, onProgress);
         if (mixer !== this.mixer) {
             throw new MixingCancelled();
         }
@@ -804,10 +941,18 @@ export class MixingWebpage extends PhononWebpage {
             // two structures on a common cell
             family = union.world === "fcc" ? "common fcc cell" : union.world === "hex" ? "common close-packed cell" : "common cubic cell";
         }
+        let coupling = this.getCoupling();
+        let couplingText = coupling ? ["nearest", "second", "third"][coupling.shell - 1] + "-neighbour coupling " +
+            Math.round(coupling.factor * 100) + " %" : "";
+        if (!this.material2) {
+            // material 1 alone, its force constants scaled
+            return utils.format_formula_html(this.material1.name) + " (" + couplingText + ")";
+        }
         family = family ? family + ", " : "";
         return utils.format_formula_html(this.material1.name) +
             " + " + utils.format_formula_html(this.material2.name) +
-            " (" + family + percent + " % " + utils.format_formula_html(this.material2.name) + mass + ")";
+            " (" + family + percent + " % " + utils.format_formula_html(this.material2.name) + mass +
+            (couplingText ? ", " + couplingText : "") + ")";
     }
 
     async refreshMixing(pairChanged, callback) {
@@ -815,7 +960,8 @@ export class MixingWebpage extends PhononWebpage {
             return;
         }
 
-        if (!this.material2) {
+        this.updateCouplingLabel();
+        if (!this.material2 && !this.getCoupling()) {
             // plain material 1, as on the phonon page
             this.mixToken += 1;
             if (this.mixer) {
@@ -844,21 +990,21 @@ export class MixingWebpage extends PhononWebpage {
         let token = ++this.mixToken;
         // a plain material 1 load still in flight must not replace the mixture
         this.beginLoad();
-        let x = this.character;
-        let massFraction = this.getMassFraction();
+        // material 1 alone (a scaled coupling): the pair of it with itself at x = 0
+        let x = this.material2 ? this.character : 0;
+        let massFraction = this.material2 ? this.getMassFraction() : 0;
         if (pairChanged) {
             this.mixAgain = false;
             if (this.mixRunning && this.mixer) {
                 // a step of the previous call is not wanted any more
                 this.mixer.cancel();
             }
-            this.startLoadingFeedback(this.material1.name + " + " + this.material2.name);
+            this.startLoadingFeedback(this.material1.name + (this.material2 ? " + " + this.material2.name : ""));
         }
         let running = { started: Date.now(), done: 0, total: 0 };
         this.mixRunning = running;
         // a new pair: the bands of material 1 are the first half of the bar
-        let pairShare = pairChanged && !(this.pairCache &&
-            this.pairCache.key === this.material1.url + "::" + this.material2.url) ? 0.5 : 0;
+        let pairShare = pairChanged && !(this.pairCache && this.pairCache.key === this.pairKey()) ? 0.5 : 0;
 
         try {
             let pair = await this.getSampledPair((done, total) => {

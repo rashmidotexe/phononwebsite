@@ -55,14 +55,30 @@ export function summarizePair(sampled) {
     };
 }
 
-export function samplePair(raws, entries, dielectrics) {
-    let endpoint1 = buildMixingEndpoint(raws[0], entries[0], dielectrics[0]);
-    let endpoint2 = buildMixingEndpoint(raws[1], entries[1], dielectrics[1]);
+export function samplePair(raws, entries, dielectrics, coupling = null) {
+    let endpoint1 = buildMixingEndpoint(raws[0], entries[0], dielectrics[0], coupling);
+    let endpoint2 = buildMixingEndpoint(raws[1], entries[1], dielectrics[1], coupling);
     let sampled = sampleMixingPair(endpoint1, endpoint2);
     if (!sampled.qpoints.length) {
         throw new Error('The two materials have no high-symmetry segment in common.');
     }
     return sampled;
+}
+
+export async function preparePair(raws, entries, dielectrics, options = {}, onProgress = null) {
+    /*
+    the sampled pair, its summary and the bands drawn as the reference.
+    options.coupling ({ shell, factor }) scales the force constants of one
+    neighbour shell in both materials. options.single: material 1 alone (given as
+    both materials, shown at x = 0), with its unscaled bands as the reference.
+    */
+    let coupling = options.coupling && options.coupling.factor !== 1 ? options.coupling : null;
+    let sampled = samplePair(raws, entries, dielectrics, coupling);
+    let referencePair = options.single && coupling ? samplePair(raws, entries, dielectrics, null) : sampled;
+    let reference = await computeReferenceEigenvalues(referencePair, {
+        progress: (done, total) => onProgress && onProgress(done, total),
+    });
+    return { sampled: sampled, summary: summarizePair(sampled), reference: reference };
 }
 
 export function packModes(modes, natoms) {
@@ -180,14 +196,11 @@ class InlineMixing {
         this.sampled = null;
     }
 
-    async setPair(raws, entries, dielectrics, onProgress) {
+    async setPair(raws, entries, dielectrics, options, onProgress) {
         this.sampled = null;
-        let sampled = samplePair(raws, entries, dielectrics);
-        let reference = await computeReferenceEigenvalues(sampled, {
-            progress: (done, total) => onProgress && onProgress(done, total),
-        });
-        this.sampled = sampled;
-        return { summary: summarizePair(sampled), reference: reference };
+        let pair = await preparePair(raws, entries, dielectrics, options, onProgress);
+        this.sampled = pair.sampled;
+        return { summary: pair.summary, reference: pair.reference };
     }
 
     async mix(x, massFraction, onProgress) {
@@ -267,8 +280,8 @@ class WorkerMixing {
         jobs.forEach((job) => job.reject(error));
     }
 
-    setPair(raws, entries, dielectrics, onProgress) {
-        return this.request({ type: 'pair', raws: raws, entries: entries, dielectrics: dielectrics }, onProgress);
+    setPair(raws, entries, dielectrics, options, onProgress) {
+        return this.request({ type: 'pair', raws: raws, entries: entries, dielectrics: dielectrics, options: options }, onProgress);
     }
 
     mix(x, massFraction, onProgress) {

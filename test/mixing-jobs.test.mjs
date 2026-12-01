@@ -68,7 +68,7 @@ describe('mixing off the main thread', () => {
         assert.equal(typeof Worker, 'undefined');
         let runner = createMixingRunner();
         let progress = [];
-        let pair = await runner.setPair(RAWS, ENTRIES, [null, null], (done, total) => progress.push(done / total));
+        let pair = await runner.setPair(RAWS, ENTRIES, [null, null], {}, (done, total) => progress.push(done / total));
         assert.equal(pair.reference.length, pair.summary.nqpoints);
         assert.equal(progress[progress.length - 1], 1);
         // the bands without displacements; those of one q-point on request

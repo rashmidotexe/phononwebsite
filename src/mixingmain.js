@@ -17,6 +17,7 @@ initPhononPage(
             p.setCharacterInput($('#character_range'), $('#character_value'));
             p.setMixingNote($('#mixing_note'));
             p.setMassInput($('#mass_toggle'), $('#mass_range'), $('#mass_value'));
+            p.setCouplingInput($('#coupling_shell'), $('#coupling_range'), $('#coupling_value'));
         },
     }
 );

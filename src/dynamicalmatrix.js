@@ -110,9 +110,113 @@ export function getAsrCorrectedCompactForceConstants(payload) {
     return payload._cached_asr_force_constants_compact;
 }
 
+// bond lengths (Å) closer than this to the previous one belong to the same shell
+const SHELL_TOLERANCE = 0.05;
+
+function bondLength(payload, superIndex, atom) {
+    let address = payload.multiplicity[superIndex][atom][1];
+    let v = payload.shortest_vectors[address];
+    let lattice = payload.primitive_lattice;
+    let r = [0, 1, 2].map((d) => v[0] * lattice[0][d] + v[1] * lattice[1][d] + v[2] * lattice[2][d]);
+    return Math.sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+}
+
+export function getNeighbourShells(payload) {
+    /*
+    the neighbour shells of the force constants: their distinct bond lengths,
+    nearest first, lengths within SHELL_TOLERANCE of the previous one joined.
+    Returns { shells: [{ min, max, bonds }], index: shell of (primitive atom i,
+    supercell atom s) at i * supercell_natoms + s (-1: the atom itself),
+    self: the supercell index of each primitive atom }. A bond and its reverse
+    have the same length, so a shell is the same seen from either end.
+    */
+    if (payload._neighbour_shells) {
+        return payload._neighbour_shells;
+    }
+    let natoms = payload.masses.length;
+    let nsuper = payload.s2pp_map.length;
+    let lengths = new Float64Array(natoms * nsuper);
+    let self = new Array(natoms).fill(-1);
+    let all = [];
+    for (let i = 0; i < natoms; i++) {
+        for (let s = 0; s < nsuper; s++) {
+            let length = bondLength(payload, s, i);
+            lengths[i * nsuper + s] = length;
+            if (length < 1e-6) {
+                self[i] = s;
+            } else {
+                all.push(length);
+            }
+        }
+    }
+    all.sort((a, b) => a - b);
+    let shells = [];
+    for (let length of all) {
+        let last = shells[shells.length - 1];
+        if (last && length - last.max <= SHELL_TOLERANCE) {
+            last.max = length;
+            last.bonds += 1;
+        } else {
+            shells.push({ min: length, max: length, bonds: 1 });
+        }
+    }
+    let index = new Int16Array(natoms * nsuper).fill(-1);
+    for (let k = 0; k < lengths.length; k++) {
+        if (lengths[k] < 1e-6) {
+            continue;
+        }
+        index[k] = shells.findIndex((shell) => lengths[k] <= shell.max + 1e-9);
+    }
+    payload._neighbour_shells = { shells: shells, index: index, self: self };
+    return payload._neighbour_shells;
+}
+
+function getScaledCompactForceConstants(payload) {
+    /*
+    payload.shell_scaling = { shell (1: nearest neighbours), factor }: the force
+    constants of that neighbour shell times factor. The on-site term takes the
+    opposite change, so that the forces on a rigidly translated crystal still
+    vanish (acoustic modes at 0 at Gamma). Only the symmetric part of each 3 x 3
+    bond block is scaled: in a low-symmetry cell the blocks of a shell need not
+    add up to a symmetric matrix, and the on-site term must stay symmetric; the
+    antisymmetric part (small, and zero for a bond along a symmetry axis) is kept.
+    */
+    let base = getAsrCorrectedCompactForceConstants(payload);
+    let scaling = payload.shell_scaling;
+    if (!base || !scaling || scaling.factor === 1) {
+        return base;
+    }
+    let key = scaling.shell + ':' + scaling.factor;
+    if (payload._scaled_force_constants && payload._scaled_force_constants.key === key) {
+        return payload._scaled_force_constants.fc;
+    }
+    let { index, self } = getNeighbourShells(payload);
+    let nsuper = payload.s2pp_map.length;
+    let fc = cloneCompactForceConstants(base);
+    let change = scaling.factor - 1;
+    for (let i = 0; i < fc.length; i++) {
+        let onSite = fc[i][self[i]];
+        for (let s = 0; s < nsuper; s++) {
+            if (index[i * nsuper + s] !== scaling.shell - 1) {
+                continue;
+            }
+            let block = fc[i][s];
+            for (let a = 0; a < 3; a++) {
+                for (let b = 0; b < 3; b++) {
+                    let delta = change * 0.5 * (base[i][s][a][b] + base[i][s][b][a]);
+                    block[a][b] += delta;
+                    onSite[a][b] -= delta;
+                }
+            }
+        }
+    }
+    payload._scaled_force_constants = { key: key, fc: fc };
+    return fc;
+}
+
 export function buildDynamicalMatrixBlocks(payload, qpoint, qDirection = null) {
     let masses = payload.masses;
-    let forceConstants = getAsrCorrectedCompactForceConstants(payload);
+    let forceConstants = getScaledCompactForceConstants(payload);
     let shortestVectors = payload.shortest_vectors;
     let multiplicity = payload.multiplicity;
     let s2ppMap = payload.s2pp_map;

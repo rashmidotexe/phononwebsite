@@ -2758,10 +2758,14 @@ function makeSegment(qpoints, segment, sampleAt) {
     };
 }
 
-function buildPhononDBEndpoint(raw, entry) {
+function buildPhononDBEndpoint(raw, entry, coupling = null) {
     let payload = raw.dynamical_matrix;
     if (!payload.primitive_lattice) {
         payload.primitive_lattice = raw.lattice;
+    }
+    if (coupling && coupling.factor !== 1) {
+        // the force constants of one neighbour shell scaled (dynamicalmatrix.js)
+        payload = Object.assign({}, payload, { shell_scaling: { shell: coupling.shell, factor: coupling.factor } });
     }
     let factor = Number(payload.frequency_conversion_factor) || 1.0;
     let factorSq = factor * factor;
@@ -3034,16 +3038,18 @@ function fileFrameEndpoint(endpoint, raw, entry) {
     return endpoint;
 }
 
-export function buildMixingEndpoint(raw, entry, dielectric = null) {
+export function buildMixingEndpoint(raw, entry, dielectric = null, coupling = null) {
     /*
     raw is the parsed json of a PhononDB (internal format with a dynamical_matrix)
     or a Materials Project OpenData phonon file; entry is its menu entry.
     dielectric ({ born, dielectric, labels }, see mpdielectric.js) supplies the
     Born charges and dielectric tensor of a Materials Project material.
+    coupling ({ shell, factor }) scales the force constants of one neighbour shell
+    (1: nearest neighbours); only a file with force constants can take it.
     */
     let endpoint;
     if (raw.dynamical_matrix) {
-        endpoint = buildPhononDBEndpoint(raw, entry);
+        endpoint = buildPhononDBEndpoint(raw, entry, coupling);
     } else if (raw.eigendisplacements && raw.structure) {
         endpoint = buildMaterialsProjectEndpoint(raw, dielectric);
     } else {
