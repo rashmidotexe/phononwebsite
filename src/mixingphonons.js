@@ -5664,6 +5664,11 @@ function presentInFileFrame(data, endpoint) {
         positionsRed[place[s]] = p.map((v) => v - Math.floor(v + 1e-9));
         atomTypes[place[s]] = data.atom_types[s];
     }
+    let siteSpecies = null;
+    if (data.site_species) {
+        siteSpecies = new Array(n);
+        data.site_species.forEach((species, s) => { siteSpecies[place[s]] = species; });
+    }
 
     let canonicalReciprocal = utils.rec_lat(data.lattice);
     let qpoints = data.qpoints.map((q) => {
@@ -5692,6 +5697,7 @@ function presentInFileFrame(data, endpoint) {
         qpoints: qpoints,
         vectors: vectors,
         repetitions: endpoint.repetitions || data.repetitions,
+        site_species: siteSpecies || data.site_species,
     });
 }
 
@@ -5825,6 +5831,10 @@ export async function computeMixedPhonon(sampled, x, massFraction = x, options =
         nac_mode: sampled.recomputeNac ? 'recomputed' : 'interpolated',
         // the share of each atom type in every mode (for the mode weights of the plot)
         mode_weights: weights ? { atom_numbers: types.numbers, weights: weights } : null,
+        // the species of each site in material 1 and 2, and x (the electronic bands of
+        // the virtual crystal, tightbinding.js)
+        site_species: endpoint1.siteTypes.map((type, s) => [type, endpoint2.siteTypes[s]]),
+        mixing_x: x,
     };
     return presentInFileFrame(data, endpoint1);
 }

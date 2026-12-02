@@ -41,15 +41,38 @@
             border: 1px solid #b6c2cf;
             border-radius: 0.4rem;
         }
-        #character_range, #mass_range, #coupling_range {
+        #character_range, #mass_range, #coupling_range, #hopping_range {
             width: 100%;
         }
-        #mass_range:disabled, #coupling_range:disabled, #coupling_shell:disabled {
+        #mass_range:disabled, #coupling_range:disabled, #coupling_shell:disabled, #hopping_range:disabled {
             opacity: 0.4;
         }
-        #mass_toggle_label, #mass_value, #coupling_value {
+        #mass_toggle_label, #mass_value, #coupling_value, #hopping_value {
             display: block;
             font-size: 0.9em;
+        }
+        /* the phonon dispersion above the electronic bands */
+        .flex-highcharts {
+            display: flex;
+            flex-direction: column;
+        }
+        #highcharts {
+            position: relative;
+            height: auto;
+            flex: 3 1 0;
+            min-height: 360px;
+        }
+        #electronic-bands {
+            width: 100%;
+            flex: 2 1 0;
+            min-height: 320px;
+            margin-top: 12px;
+        }
+        #electronic_note {
+            flex: none;
+            font-size: 0.8em;
+            opacity: 0.8;
+            margin-top: 0.3rem;
         }
         .family-tag {
             font-size: 0.75em;
@@ -108,6 +131,10 @@
                     </select>
                     <input id="coupling_range" type="range" min="0" max="200" step="5" value="100">
                     <div id="coupling_value"></div>
+
+                    <h3>Electronic hopping %:</h3>
+                    <input id="hopping_range" type="range" min="0" max="200" step="5" value="100">
+                    <div id="hopping_value"></div>
                 </div>
 
                 <div id="options-list">
@@ -275,6 +302,8 @@
             <div class="flex-vibcrystal"><div id="vibcrystal"></div></div>
             <div class="flex-highcharts">
                 <div id="highcharts"></div>
+                <div id="electronic-bands"></div>
+                <div id="electronic_note"></div>
                 <div id="raman-spectrum" style="height: 400px; width: 100%; margin-top: 20px;"></div>
             </div>
         </div>

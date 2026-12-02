@@ -9,6 +9,12 @@ import {
 } from './mixingphonons.js';
 import { createMixingRunner, MixingCancelled } from './mixingjobs.js';
 import { getNeighbourShells } from './dynamicalmatrix.js';
+import {
+    buildTightBindingModel,
+    computeTightBindingBands,
+    unsupportedElements,
+    MAX_TIGHT_BINDING_ATOMS,
+} from './tightbinding.js';
 import { loadMaterialsProjectDielectric } from './mpdielectric.js';
 import * as utils from './utils.js';
 
@@ -170,6 +176,210 @@ export class MixingWebpage extends PhononWebpage {
         // the force constants of one neighbour shell (1: nearest) times factor, in
         // both materials (dynamicalmatrix.js); factor 1 leaves them as they are
         this.coupling = { shell: 1, factor: 1 };
+        // the electronic bands (tightbinding.js): factor of all tight-binding hoppings
+        this.hopping = 1;
+        this.electronicKey = null;
+        this.electronicToken = 0;
+    }
+
+    setElectronicInput(dom_chart, dom_range, dom_value, dom_note) {
+        /*
+        the electronic bands of the structure shown, from an empirical tight-binding
+        model, and the slider of its hopping parameter
+        */
+        this.dom_electronic_chart = dom_chart;
+        this.dom_hopping_range = dom_range;
+        this.dom_hopping_value = dom_value;
+        this.dom_electronic_note = dom_note;
+        dom_range.on('input', () => {
+            this.hopping = Number(dom_range.val()) / 100;
+            this.updateElectronicBands();
+        });
+        this.hopping = Number(dom_range.val()) / 100;
+    }
+
+    update(dispersion = true) {
+        super.update(dispersion);
+        if (dispersion) {
+            this.updateElectronicBands();
+        }
+    }
+
+    getElectronicStructure() {
+        /*
+        the structure shown, with the species of each site of a virtual crystal;
+        a reason instead when the model does not apply
+        */
+        let phonon = this.phonon;
+        if (!phonon || !phonon.lat || !phonon.atom_pos_car || !phonon.kpoints) {
+            return { reason: "" };
+        }
+        if (phonon.mixed_union) {
+            return { reason: "not available for a mixture of two structures on a common cell" };
+        }
+        let species = phonon.site_species || phonon.atom_types;
+        let missing = unsupportedElements(species.flat());
+        if (missing.length) {
+            return { reason: "not available: the model has no sp parameters for " + missing.join(", ") };
+        }
+        if (species.length > MAX_TIGHT_BINDING_ATOMS) {
+            return { reason: "not available for cells of more than " + MAX_TIGHT_BINDING_ATOMS + " atoms" };
+        }
+        return {
+            structure: { lattice: phonon.lat, positions: phonon.atom_pos_car, species: species },
+            x: phonon.site_species ? phonon.mixing_x || 0 : 0,
+        };
+    }
+
+    async updateElectronicBands() {
+        if (!this.dom_electronic_chart) {
+            return;
+        }
+        let phonon = this.phonon;
+        let hopping = this.hopping;
+        let key = phonon ? phonon : null;
+        if (this.electronicKey && this.electronicKey.phonon === key && this.electronicKey.hopping === hopping) {
+            return;
+        }
+        this.electronicKey = { phonon: key, hopping: hopping };
+        let token = ++this.electronicToken;
+        let percent = Math.round(hopping * 100);
+        let input = this.getElectronicStructure();
+        if (!input.structure) {
+            this.dom_hopping_range.prop('disabled', true);
+            this.dom_hopping_value.html(input.reason);
+            this.dom_electronic_chart.hide();
+            this.dom_electronic_note.text("");
+            return;
+        }
+        this.dom_hopping_range.prop('disabled', false);
+        try {
+            let options = { x: input.x };
+            let bands = await computeTightBindingBands(
+                buildTightBindingModel(input.structure, Object.assign({ hopping: hopping }, options)), phonon.kpoints);
+            let reference = hopping !== 1
+                ? await computeTightBindingBands(buildTightBindingModel(input.structure, options), phonon.kpoints)
+                : null;
+            if (token !== this.electronicToken) {
+                return;
+            }
+            this.dom_electronic_chart.show();
+            this.drawElectronicBands(phonon, bands, reference);
+            this.dom_hopping_value.html(percent + " % of the hopping parameters" + this.describeGap(phonon, bands));
+            this.dom_electronic_note.text(
+                "Electronic bands from an empirical tight-binding model (Harrison: s and p orbitals, " +
+                "nearest-neighbour hoppings V = η ħ²/(m d²) from the bond lengths, free-atom on-site energies; " +
+                "no spin–orbit coupling, no d states). It is built from the structure, not from the phonon data. " +
+                "Valence-band widths are realistic; band gaps are not quantitative. " +
+                "Energies are relative to the top of the valence band (dashed line). " +
+                (input.x && phonon.site_species ? "In a mixture the on-site energies of each site are interpolated with the character. " : "") +
+                "The hopping slider multiplies all hoppings and leaves the on-site energies unchanged" +
+                (reference ? "; the dotted lines are the bands at 100 %." : "."));
+        } catch (error) {
+            if (token === this.electronicToken) {
+                console.error(error);
+                this.dom_hopping_value.html("the electronic bands could not be computed");
+                this.dom_electronic_chart.hide();
+            }
+        }
+    }
+
+    qpointLabel(phonon, k) {
+        // the label of q index k when it is a high-symmetry point
+        let label = phonon.highsym_qpts ? phonon.highsym_qpts[phonon.distances[k]] : null;
+        if (!label) {
+            return null;
+        }
+        return String(label).replace(/\$/g, "").replace("\\Gamma", "Γ").replace("GAMMA", "Γ")
+            .replace("\\Sigma", "Σ").replace("_", "");
+    }
+
+    describeGap(phonon, bands) {
+        if (bands.fractional) {
+            return " (a fractional number of electrons: no band gap given)";
+        }
+        if (bands.gap === null) {
+            return "";
+        }
+        if (bands.gap <= 0.005) {
+            return "; no band gap";
+        }
+        let top = this.qpointLabel(phonon, bands.vbmIndex);
+        let bottom = this.qpointLabel(phonon, bands.cbmIndex);
+        let kind;
+        if (bands.vbmIndex === bands.cbmIndex || (top && top === bottom)) {
+            kind = "direct" + (top ? ", at " + top : "");
+        } else if (top && bottom) {
+            kind = "indirect, " + top + " → " + bottom;
+        } else if (top || bottom) {
+            // one edge between the labelled points of the path
+            kind = "indirect, " + (top ? "valence-band top at " + top : "conduction-band bottom at " + bottom);
+        } else {
+            kind = "indirect";
+        }
+        return "; band gap " + bands.gap.toFixed(2) + " eV (" + kind + ")";
+    }
+
+    drawElectronicBands(phonon, bands, reference) {
+        let dists = phonon.distances;
+        let breaks = phonon.line_breaks || [[0, dists.length]];
+        let seriesOf = (eigenvalues, style) => {
+            let series = [];
+            for (let n = 0; n < eigenvalues[0].length; n++) {
+                let data = [];
+                breaks.forEach(([start, end]) => {
+                    if (data.length) {
+                        data.push([data[data.length - 1][0], null]);
+                    }
+                    for (let k = start; k < end; k++) {
+                        data.push([dists[k], eigenvalues[k][n]]);
+                    }
+                });
+                series.push(Object.assign({ data: data, showInLegend: false, marker: { enabled: false }, turboThreshold: 0 }, style));
+            }
+            return series;
+        };
+        let series = seriesOf(bands.eigenvalues, {
+            color: '#0066FF', lineWidth: 2, zIndex: 5,
+            states: { hover: { lineWidthPlus: 0 } },
+        });
+        if (reference) {
+            series = series.concat(seriesOf(reference.eigenvalues, {
+                color: '#555555', dashStyle: 'Dot', lineWidth: 1.5, zIndex: 4,
+                enableMouseTracking: false, states: { inactive: { opacity: 1 } },
+            }));
+        }
+        let ticks = Object.keys(phonon.highsym_qpts || {}).map(Number).filter(Number.isFinite).sort((a, b) => a - b);
+        let self = this;
+        if (this.electronicChart) {
+            this.electronicChart.destroy();
+            this.electronicChart = null;
+        }
+        this.electronicChart = globalThis.Highcharts.chart(this.dom_electronic_chart[0], {
+            chart: { type: 'line', zoomType: 'xy' },
+            accessibility: { enabled: false },
+            title: { text: 'Electronic bands (tight-binding model)', style: { fontSize: '16px' } },
+            xAxis: {
+                tickPositions: ticks,
+                plotLines: ticks.map((value) => ({ value: value, color: '#555555', width: 1, zIndex: 6 })),
+                lineWidth: 0, minorGridLineWidth: 0, lineColor: 'transparent', minorTickLength: 0, tickLength: 0,
+                labels: {
+                    style: { fontSize: '20px' },
+                    formatter: function() {
+                        let k = phonon.qindex ? phonon.qindex[this.value] : undefined;
+                        return k === undefined ? '' : (self.qpointLabel(phonon, k) || '');
+                    },
+                },
+            },
+            yAxis: {
+                title: { text: 'Energy (eV)' },
+                plotLines: [{ value: 0, color: '#000000', width: 1, dashStyle: 'Dash' }],
+            },
+            tooltip: { formatter: function() { return Math.round(this.y * 100) / 100 + ' eV'; } },
+            legend: { enabled: false },
+            plotOptions: { line: { animation: false }, series: { animation: false } },
+            series: series,
+        });
     }
 
     setMaterial2List(dom_mat2, dom_note) { this.dom_mat2 = dom_mat2; this.dom_mat2_note = dom_note; }
@@ -1032,6 +1242,10 @@ export class MixingWebpage extends PhononWebpage {
             // alloy eigenvectors are in the atom gauge: animate with the atomic phase
             phonon.addatomphase = true;
             phonon.reference_eigenvalues = pair.reference;
+            // the electronic bands of the virtual crystal: the species of each site
+            phonon.site_species = data.site_species || null;
+            phonon.mixing_x = data.mixing_x || 0;
+            phonon.mixed_union = !!data.site_index;
             this.attachMixedVectors(phonon, data, x, massFraction);
 
             this.phonon = phonon;
