@@ -20,6 +20,11 @@ energies as they are: the tight-binding hopping parameter itself.
 
 A virtual crystal of two materials mixes the on-site energies of each site
 linearly with x; the hoppings follow the bond lengths of the mixed structure.
+
+A frozen phonon displaces the atoms along one mode. The bonds are those of the
+undistorted crystal; their lengths and directions, and so the hoppings, follow
+the displaced atoms. A mode at q other than Gamma is frozen in the smallest
+diagonal supercell in which it is periodic.
 */
 import { solveComplexHermitianWithEigenWasm } from './eigenwasm.js';
 
@@ -122,6 +127,8 @@ export function buildTightBindingModel(structure, options = {}) {
     structure: { lattice (rows, A), positions (cartesian, A), species: per site
     [type] or [type1, type2] with options.x the share of type2 }.
     options.hopping: factor of all hoppings (1: Harrison's).
+    options.displacements: cartesian displacement of each atom (A), applied to
+    the bonds of the undistorted structure.
     */
     let x = options.x || 0;
     let hopping = options.hopping === undefined ? 1 : options.hopping;
@@ -133,8 +140,14 @@ export function buildTightBindingModel(structure, options = {}) {
     let mix = (types, value) => (types.length > 1 ? (1 - x) * value(types[0]) + x * value(types[1]) : value(types[0]));
     let onsite = species.map((types) => [0, 1].map((orbital) => mix(types, (type) => TERM_VALUES[type][orbital])));
     let electrons = species.reduce((sum, types) => sum + mix(types, (type) => VALENCE[type]), 0);
-    let bonds = neighbourBonds(structure.lattice, structure.positions).map((bond) =>
-        Object.assign(bond, { block: slaterKoster(bond.v, bond.d, hopping) }));
+    let displacements = options.displacements || null;
+    let bonds = neighbourBonds(structure.lattice, structure.positions).map((bond) => {
+        if (displacements) {
+            bond.v = bond.v.map((c, axis) => c + displacements[bond.b][axis] - displacements[bond.a][axis]);
+            bond.d = Math.hypot(bond.v[0], bond.v[1], bond.v[2]);
+        }
+        return Object.assign(bond, { block: slaterKoster(bond.v, bond.d, hopping) });
+    });
     return { natoms: species.length, onsite: onsite, bonds: bonds, electrons: electrons, hopping: hopping };
 }
 
@@ -163,15 +176,21 @@ function hamiltonian(model, q) {
     return { real: real, imag: imag };
 }
 
-export async function computeTightBindingBands(model, qpoints) {
+export async function computeTightBindingBands(model, qpoints, options = {}) {
     /*
     the bands along the path (qpoints in reduced coordinates of the reciprocal
     lattice), in eV, the top of the valence band at 0; with the band gap: its size
     and the q indices of the valence-band maximum and conduction-band minimum.
     Two electrons per band: the lowest electrons / 2 bands are filled.
+    options.zero: the energy put at 0 instead of the top of the valence band (that
+    of another structure, to compare the band edges). options.cancelled: checked
+    before each q-point; the result is null when it returns true.
     */
     let raw = [];
     for (let q of qpoints) {
+        if (options.cancelled && options.cancelled()) {
+            return null;
+        }
         let { real, imag } = hamiltonian(model, q);
         let solution = await solveComplexHermitianWithEigenWasm(real, imag, { vectors: 'none' });
         raw.push(Array.from(solution.values).sort((a, b) => a - b));
@@ -193,7 +212,8 @@ export async function computeTightBindingBands(model, qpoints) {
             cbmIndex = k;
         }
     });
-    let zero = Number.isFinite(vbm) ? vbm : 0;
+    let top = Number.isFinite(vbm) ? vbm : 0;
+    let zero = options.zero === undefined ? top : options.zero;
     return {
         eigenvalues: raw.map((values) => values.map((value) => value - zero)),
         filled: filled,
@@ -202,7 +222,89 @@ export async function computeTightBindingBands(model, qpoints) {
         vbmIndex: vbmIndex,
         cbmIndex: cbmIndex,
         valenceWidth: Number.isFinite(vbm) ? vbm - Math.min(...raw.map((values) => values[0])) : null,
-        // the band energies before the shift, for a reference drawn on the same scale
+        // the band edges before the shift, and the shift
+        vbm: Number.isFinite(vbm) ? vbm : null,
+        cbm: Number.isFinite(cbm) ? cbm : null,
         offset: zero,
     };
+}
+
+export function commensurateSupercell(q, maxRepeat = 8) {
+    /*
+    the smallest diagonal supercell [n1, n2, n3] in which a mode at q (reduced
+    coordinates) is periodic: n_i q_i whole numbers; null when one would need more
+    than maxRepeat cells along an axis
+    */
+    let size = q.map((value) => {
+        for (let n = 1; n <= maxRepeat; n++) {
+            if (Math.abs(n * value - Math.round(n * value)) < 1e-4) {
+                return n;
+            }
+        }
+        return null;
+    });
+    return size.includes(null) ? null : size;
+}
+
+export function frozenPhononStructure(structure, mode, amplitude, supercell) {
+    /*
+    the supercell of a structure { lattice, positions (cartesian), reduced
+    (positions in lattice coordinates), species } and the displacements of a
+    frozen phonon: mode { q (reduced), vectors (per atom, cartesian [re, im] for
+    x, y, z), atomPhase (the phase of each atom includes q . its position) }.
+    The displacement of atom i in cell R is Re(c e_i exp(2 pi i q.(R [+ r_i]))), the
+    global phase c chosen to make the pattern as large as possible, scaled so the
+    largest displacement is |amplitude| (A); the sign of amplitude picks the half
+    period. Returns null when the mode does not move the atoms.
+    */
+    let [n1, n2, n3] = supercell;
+    let lattice = structure.lattice;
+    let positions = [];
+    let species = [];
+    let complex = [];
+    for (let i = 0; i < n1; i++) {
+        for (let j = 0; j < n2; j++) {
+            for (let k = 0; k < n3; k++) {
+                structure.positions.forEach((position, a) => {
+                    positions.push([0, 1, 2].map((c) => position[c] + i * lattice[0][c] + j * lattice[1][c] + k * lattice[2][c]));
+                    species.push(structure.species[a]);
+                    let phase = mode.q[0] * i + mode.q[1] * j + mode.q[2] * k;
+                    if (mode.atomPhase) {
+                        phase += mode.q[0] * structure.reduced[a][0] + mode.q[1] * structure.reduced[a][1] + mode.q[2] * structure.reduced[a][2];
+                    }
+                    let c = Math.cos(2 * Math.PI * phase);
+                    let s = Math.sin(2 * Math.PI * phase);
+                    complex.push(mode.vectors[a].map(([re, im]) => [re * c - im * s, re * s + im * c]));
+                });
+            }
+        }
+    }
+    // the global phase that maximises the sum of the squared real parts:
+    // exp(-i arg(sum z^2) / 2)
+    let sumRe = 0;
+    let sumIm = 0;
+    complex.forEach((atom) => atom.forEach(([re, im]) => {
+        sumRe += re * re - im * im;
+        sumIm += 2 * re * im;
+    }));
+    let angle = -Math.atan2(sumIm, sumRe) / 2;
+    let cg = Math.cos(angle);
+    let sg = Math.sin(angle);
+    let displacements = complex.map((atom) => atom.map(([re, im]) => re * cg - im * sg));
+    let largest = Math.max(...displacements.map((u) => Math.hypot(u[0], u[1], u[2])));
+    if (!(largest > 1e-12)) {
+        return null;
+    }
+    let scale = amplitude / largest;
+    return {
+        lattice: lattice.map((row, axis) => row.map((c) => c * supercell[axis])),
+        positions: positions,
+        species: species,
+        displacements: displacements.map((u) => u.map((c) => c * scale)),
+    };
+}
+
+export function supercellPath(qpoints, supercell) {
+    // the path in reduced coordinates of the reciprocal lattice of the supercell
+    return qpoints.map((q) => q.map((value, axis) => value * supercell[axis]));
 }

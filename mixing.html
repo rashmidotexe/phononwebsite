@@ -41,13 +41,13 @@
             border: 1px solid #b6c2cf;
             border-radius: 0.4rem;
         }
-        #character_range, #mass_range, #coupling_range, #hopping_range {
+        #character_range, #mass_range, #coupling_range, #hopping_range, #frozen_range {
             width: 100%;
         }
-        #mass_range:disabled, #coupling_range:disabled, #coupling_shell:disabled, #hopping_range:disabled {
+        #mass_range:disabled, #coupling_range:disabled, #coupling_shell:disabled, #hopping_range:disabled, #frozen_range:disabled {
             opacity: 0.4;
         }
-        #mass_toggle_label, #mass_value, #coupling_value, #hopping_value {
+        #mass_toggle_label, #mass_value, #coupling_value, #hopping_value, #frozen_value {
             display: block;
             font-size: 0.9em;
         }
@@ -135,6 +135,10 @@
                     <h3>Electronic hopping %:</h3>
                     <input id="hopping_range" type="range" min="0" max="200" step="5" value="100">
                     <div id="hopping_value"></div>
+
+                    <h3>Frozen phonon (Å):</h3>
+                    <input id="frozen_range" type="range" min="-0.3" max="0.3" step="0.01" value="0">
+                    <div id="frozen_value"></div>
                 </div>
 
                 <div id="options-list">

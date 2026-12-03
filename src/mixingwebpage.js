@@ -14,6 +14,9 @@ import {
     computeTightBindingBands,
     unsupportedElements,
     MAX_TIGHT_BINDING_ATOMS,
+    commensurateSupercell,
+    frozenPhononStructure,
+    supercellPath,
 } from './tightbinding.js';
 import { loadMaterialsProjectDielectric } from './mpdielectric.js';
 import * as utils from './utils.js';
@@ -176,16 +179,21 @@ export class MixingWebpage extends PhononWebpage {
         // the force constants of one neighbour shell (1: nearest) times factor, in
         // both materials (dynamicalmatrix.js); factor 1 leaves them as they are
         this.coupling = { shell: 1, factor: 1 };
-        // the electronic bands (tightbinding.js): factor of all tight-binding hoppings
+        // the electronic bands (tightbinding.js): factor of all tight-binding hoppings,
+        // and the largest displacement (A, signed) of the selected phonon frozen in
         this.hopping = 1;
+        this.frozenAmplitude = 0;
         this.electronicKey = null;
         this.electronicToken = 0;
+        // the bands of the undistorted supercell, kept while the amplitude changes
+        this.electronicReference = null;
     }
 
-    setElectronicInput(dom_chart, dom_range, dom_value, dom_note) {
+    setElectronicInput(dom_chart, dom_range, dom_value, dom_note, dom_frozen_range, dom_frozen_value) {
         /*
         the electronic bands of the structure shown, from an empirical tight-binding
-        model, and the slider of its hopping parameter
+        model; the slider of its hopping parameter, and that of the amplitude of the
+        selected phonon frozen into the structure
         */
         this.dom_electronic_chart = dom_chart;
         this.dom_hopping_range = dom_range;
@@ -196,6 +204,15 @@ export class MixingWebpage extends PhononWebpage {
             this.updateElectronicBands();
         });
         this.hopping = Number(dom_range.val()) / 100;
+        if (dom_frozen_range) {
+            this.dom_frozen_range = dom_frozen_range;
+            this.dom_frozen_value = dom_frozen_value;
+            dom_frozen_range.on('input', () => {
+                this.frozenAmplitude = Number(dom_frozen_range.val());
+                this.updateElectronicBands();
+            });
+            this.frozenAmplitude = Number(dom_frozen_range.val());
+        }
     }
 
     update(dispersion = true) {
@@ -203,6 +220,12 @@ export class MixingWebpage extends PhononWebpage {
         if (dispersion) {
             this.updateElectronicBands();
         }
+    }
+
+    selectModeByBandIndex(k, n, syncChart = true) {
+        super.selectModeByBandIndex(k, n, syncChart);
+        // the frozen phonon is the selected mode
+        this.updateElectronicBands();
     }
 
     getElectronicStructure() {
@@ -231,50 +254,169 @@ export class MixingWebpage extends PhononWebpage {
         };
     }
 
+    getFrozenPhonon(phonon, input) {
+        /*
+        the selected mode frozen in: the undistorted supercell it is periodic in, the
+        displacements of its atoms and the path in the supercell's reciprocal
+        coordinates; or a reason it cannot be
+        */
+        let q = phonon.kpoints[this.k];
+        let { supercell, atoms, reason } = this.frozenSupercell(phonon, input);
+        if (reason) {
+            return { reason: reason };
+        }
+        let modes = phonon.vec ? phonon.vec[this.k] : null;
+        let vectors = modes ? modes[this.n] : null;
+        let frozen = vectors && phonon.atom_pos_red ? frozenPhononStructure(
+            Object.assign({ reduced: phonon.atom_pos_red }, input.structure),
+            { q: q, vectors: vectors, atomPhase: !!phonon.addatomphase },
+            this.frozenAmplitude, supercell) : null;
+        if (!frozen) {
+            return { waiting: true };
+        }
+        return {
+            structure: { lattice: frozen.lattice, positions: frozen.positions, species: frozen.species },
+            displacements: frozen.displacements,
+            supercell: supercell,
+            atoms: atoms,
+            path: supercellPath(phonon.kpoints, supercell),
+        };
+    }
+
+    frozenSupercell(phonon, input) {
+        // the supercell the selected mode is periodic in, or why there is none to use
+        let supercell = commensurateSupercell(phonon.kpoints[this.k]);
+        let atoms = supercell ? supercell[0] * supercell[1] * supercell[2] * input.structure.species.length : Infinity;
+        if (atoms > MAX_TIGHT_BINDING_ATOMS) {
+            return {
+                reason: "its q-point needs a supercell of more than " + MAX_TIGHT_BINDING_ATOMS +
+                    " atoms; select a mode at Γ or at a zone-boundary point",
+            };
+        }
+        return { supercell: supercell, atoms: atoms };
+    }
+
+    describeSelectedMode(phonon) {
+        let order = this.getEnergyOrderFromBandIndex(this.k, this.n) + 1;
+        let label = this.qpointLabel(phonon, this.k);
+        let q = phonon.kpoints[this.k].map((value) => Number(value.toFixed(3))).join(", ");
+        let frequency = phonon.eigenvalues[this.k][this.n];
+        return "Mode " + order + " at " + (label || "q = (" + q + ")") +
+            " (" + Math.round(frequency) + " cm<sup>-1</sup>)";
+    }
+
+    async electronicReferenceBands(phonon, frozen, x, hopping, cancelled) {
+        // the bands of the undistorted supercell, computed once per supercell and hopping
+        let cached = this.electronicReference;
+        let supercell = frozen.supercell.join("x");
+        if (cached && cached.phonon === phonon && cached.hopping === hopping && cached.x === x && cached.supercell === supercell) {
+            return cached.bands;
+        }
+        let bands = await computeTightBindingBands(
+            buildTightBindingModel(frozen.structure, { x: x, hopping: hopping }), frozen.path, { cancelled: cancelled });
+        if (bands) {
+            this.electronicReference = { phonon: phonon, hopping: hopping, x: x, supercell: supercell, bands: bands };
+        }
+        return bands;
+    }
+
     async updateElectronicBands() {
         if (!this.dom_electronic_chart) {
             return;
         }
         let phonon = this.phonon;
         let hopping = this.hopping;
-        let key = phonon ? phonon : null;
-        if (this.electronicKey && this.electronicKey.phonon === key && this.electronicKey.hopping === hopping) {
+        let amplitude = this.frozenAmplitude || 0;
+        // the frozen phonon depends on the selected mode and its displacements
+        // (those of a mixture arrive after the mode is selected)
+        let key = {
+            phonon: phonon || null,
+            hopping: hopping,
+            amplitude: amplitude,
+            k: amplitude ? this.k : null,
+            n: amplitude ? this.n : null,
+            modes: amplitude && phonon && phonon.vec ? phonon.vec[this.k] : null,
+            mode: this.dom_frozen_value ? this.k + "," + this.n : null,
+        };
+        if (this.electronicKey && Object.keys(key).every((name) => this.electronicKey[name] === key[name])) {
             return;
         }
-        this.electronicKey = { phonon: key, hopping: hopping };
+        this.electronicKey = key;
         let token = ++this.electronicToken;
+        let cancelled = () => token !== this.electronicToken;
         let percent = Math.round(hopping * 100);
         let input = this.getElectronicStructure();
+        let ranges = [this.dom_hopping_range, this.dom_frozen_range].filter(Boolean);
         if (!input.structure) {
-            this.dom_hopping_range.prop('disabled', true);
+            ranges.forEach((range) => range.prop('disabled', true));
             this.dom_hopping_value.html(input.reason);
+            if (this.dom_frozen_value) {
+                this.dom_frozen_value.html("");
+            }
             this.dom_electronic_chart.hide();
             this.dom_electronic_note.text("");
             return;
         }
-        this.dom_hopping_range.prop('disabled', false);
+        ranges.forEach((range) => range.prop('disabled', false));
+        let mode = this.describeSelectedMode(phonon);
+        let frozen = amplitude ? this.getFrozenPhonon(phonon, input) : null;
+        if (this.dom_frozen_value) {
+            if (!amplitude) {
+                let reason = this.frozenSupercell(phonon, input).reason;
+                this.dom_frozen_value.html(reason
+                    ? mode + " selected; it cannot be frozen in: " + reason
+                    : mode + " selected; move the slider to displace the atoms along it");
+            } else if (frozen.waiting) {
+                this.dom_frozen_value.html(mode + ": computing its displacements");
+            } else if (frozen.reason) {
+                this.dom_frozen_value.html(mode + " cannot be frozen in: " + frozen.reason);
+            }
+        }
         try {
-            let options = { x: input.x };
-            let bands = await computeTightBindingBands(
-                buildTightBindingModel(input.structure, Object.assign({ hopping: hopping }, options)), phonon.kpoints);
-            let reference = hopping !== 1
-                ? await computeTightBindingBands(buildTightBindingModel(input.structure, options), phonon.kpoints)
-                : null;
-            if (token !== this.electronicToken) {
+            let x = input.x;
+            let bands;
+            let reference;
+            let distorted = frozen && frozen.structure;
+            if (distorted) {
+                reference = await this.electronicReferenceBands(phonon, frozen, x, hopping, cancelled);
+                bands = reference && await computeTightBindingBands(
+                    buildTightBindingModel(frozen.structure, { x: x, hopping: hopping, displacements: frozen.displacements }),
+                    frozen.path, { cancelled: cancelled, zero: reference.offset });
+            } else {
+                bands = await computeTightBindingBands(
+                    buildTightBindingModel(input.structure, { x: x, hopping: hopping }), phonon.kpoints, { cancelled: cancelled });
+                reference = bands && hopping !== 1
+                    ? await computeTightBindingBands(buildTightBindingModel(input.structure, { x: x }), phonon.kpoints, { cancelled: cancelled })
+                    : null;
+            }
+            if (!bands || cancelled()) {
                 return;
             }
             this.dom_electronic_chart.show();
             this.drawElectronicBands(phonon, bands, reference);
             this.dom_hopping_value.html(percent + " % of the hopping parameters" + this.describeGap(phonon, bands));
-            this.dom_electronic_note.text(
-                "Electronic bands from an empirical tight-binding model (Harrison: s and p orbitals, " +
+            if (distorted && this.dom_frozen_value) {
+                this.dom_frozen_value.html(this.describeFrozenPhonon(mode, amplitude, frozen, bands, reference));
+            }
+            let note = "Electronic bands from an empirical tight-binding model (Harrison: s and p orbitals, " +
                 "nearest-neighbour hoppings V = η ħ²/(m d²) from the bond lengths, free-atom on-site energies; " +
-                "no spin–orbit coupling, no d states). It is built from the structure, not from the phonon data. " +
-                "Valence-band widths are realistic; band gaps are not quantitative. " +
-                "Energies are relative to the top of the valence band (dashed line). " +
-                (input.x && phonon.site_species ? "In a mixture the on-site energies of each site are interpolated with the character. " : "") +
-                "The hopping slider multiplies all hoppings and leaves the on-site energies unchanged" +
-                (reference ? "; the dotted lines are the bands at 100 %." : "."));
+                "no spin–orbit coupling, no d states). It is built from the structure; the phonon data enter only " +
+                "through the frozen phonon. Valence-band widths are realistic; band gaps are not quantitative. " +
+                (x && phonon.site_species ? "In a mixture the on-site energies of each site are interpolated with the character. " : "");
+            if (distorted) {
+                note += "The selected phonon is frozen in: the atoms are displaced along the mode (its pattern at the " +
+                    "moment the displacements are largest) and the hoppings follow the new bond lengths and directions" +
+                    (frozen.atoms > input.structure.species.length
+                        ? "; its q-point needs a supercell, whose bands are folded onto the path" : "") +
+                    ". The dotted lines are the undistorted structure" + (hopping !== 1 ? " at the same hopping" : "") +
+                    ", and energies are relative to its valence-band top (dashed line). The distortion lowers the " +
+                    "symmetry, so points of the path that were equivalent may no longer be.";
+            } else {
+                note += "Energies are relative to the top of the valence band (dashed line). " +
+                    "The hopping slider multiplies all hoppings and leaves the on-site energies unchanged" +
+                    (reference ? "; the dotted lines are the bands at 100 %." : ".");
+            }
+            this.dom_electronic_note.text(note);
         } catch (error) {
             if (token === this.electronicToken) {
                 console.error(error);
@@ -282,6 +424,20 @@ export class MixingWebpage extends PhononWebpage {
                 this.dom_electronic_chart.hide();
             }
         }
+    }
+
+    describeFrozenPhonon(mode, amplitude, frozen, bands, reference) {
+        let signed = (value) => (value >= 0 ? "+" : "−") + Math.abs(value).toFixed(2);
+        let gap = (value) => (value === null ? "–" : value <= 0.005 ? "0" : value.toFixed(2));
+        let [n1, n2, n3] = frozen.supercell;
+        let text = mode + " frozen in, largest displacement " + signed(amplitude) + " Å" +
+            (n1 * n2 * n3 > 1
+                ? " (" + n1 + " × " + n2 + " × " + n3 + " supercell, " + frozen.atoms + " atoms)" : "");
+        if (bands.fractional || reference.gap === null || bands.gap === null) {
+            return text;
+        }
+        return text + ": band gap " + gap(reference.gap) + " → " + gap(bands.gap) + " eV; valence-band top " +
+            signed(bands.vbm - reference.vbm) + " eV, conduction-band bottom " + signed(bands.cbm - reference.cbm) + " eV";
     }
 
     qpointLabel(phonon, k) {

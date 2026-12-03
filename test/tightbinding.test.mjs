@@ -9,6 +9,9 @@ import {
     buildTightBindingModel,
     computeTightBindingBands,
     unsupportedElements,
+    commensurateSupercell,
+    frozenPhononStructure,
+    supercellPath,
 } from '../src/tightbinding.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -70,6 +73,52 @@ describe('tight-binding bands (Harrison sp3, nearest neighbours)', () => {
         let middle = await mixed(0.5);
         let end = await mixed(1);
         assert.ok(middle.gap < start.gap && middle.gap > end.gap, [start.gap, middle.gap, end.gap].join(' '));
+    });
+
+    it('splits the top of the valence band linearly when the optical phonon at Gamma is frozen in', async () => {
+        let si = read('data/mixing/phonondb/mp-149.json.gz');
+        let structure = Object.assign({ reduced: si.atom_pos_red }, structureOf(si));
+        // the two sublattices against each other along x
+        let mode = { q: [0, 0, 0], vectors: [[[1, 0], [0, 0], [0, 0]], [[-1, 0], [0, 0], [0, 0]]], atomPhase: true };
+        let atGamma = async (amplitude) => {
+            let frozen = frozenPhononStructure(structure, mode, amplitude, [1, 1, 1]);
+            assert.ok(Math.abs(Math.max(...frozen.displacements.map((u) => Math.hypot(...u))) - Math.abs(amplitude)) < 1e-12);
+            let model = buildTightBindingModel(frozen, { displacements: frozen.displacements });
+            return (await computeTightBindingBands(model, [[0, 0, 0]], { zero: 0 })).eigenvalues[0];
+        };
+        let flat = await atGamma(1e-9);
+        let small = await atGamma(0.01);
+        let large = await atGamma(0.02);
+        // the threefold top splits; the shift of the highest state doubles with the displacement
+        let shift = (bands) => bands[3] - flat[3];
+        assert.ok(shift(small) > 0.05, 'shift ' + shift(small));
+        assert.ok(Math.abs(shift(large) / shift(small) - 2) < 0.1, shift(large) / shift(small));
+        // a C2 rotation about z turns +u into -u: the same energies at Gamma
+        let opposite = await atGamma(-0.02);
+        large.forEach((value, n) => assert.ok(Math.abs(value - opposite[n]) < 1e-9));
+    });
+
+    it('freezes a zone-boundary phonon in its supercell, whose undistorted bands are those of the cell', async () => {
+        assert.deepEqual(commensurateSupercell([0.5, 0, 0.5]), [2, 1, 2]);
+        assert.deepEqual(commensurateSupercell([0.5, 0.25, 0.75]), [2, 4, 4]);
+        assert.equal(commensurateSupercell([0.225, 0, 0.225]), null);
+        let si = read('data/mixing/phonondb/mp-149.json.gz');
+        let structure = Object.assign({ reduced: si.atom_pos_red }, structureOf(si));
+        let pure = await computeTightBindingBands(buildTightBindingModel(structureOf(si)), si.qpoints);
+        let supercell = commensurateSupercell([0.5, 0, 0.5]);
+        let mode = { q: [0.5, 0, 0.5], vectors: [[[1, 0], [0, 0], [0, 0]], [[0, 0], [0, 0], [0, 0]]], atomPhase: true };
+        let frozen = frozenPhononStructure(structure, mode, 0.1, supercell);
+        assert.equal(frozen.positions.length, 8);
+        // atoms of neighbouring cells along a1 move in opposite directions
+        assert.ok(Math.abs(frozen.displacements[0][0] + frozen.displacements[4][0]) < 1e-12);
+        let path = supercellPath(si.qpoints, supercell);
+        let undistorted = await computeTightBindingBands(buildTightBindingModel(frozen), path);
+        assert.ok(Math.abs(undistorted.gap - pure.gap) < 1e-6, undistorted.gap + ' vs ' + pure.gap);
+        let distorted = await computeTightBindingBands(
+            buildTightBindingModel(frozen, { displacements: frozen.displacements }), path, { zero: undistorted.offset });
+        assert.ok(distorted.gap < undistorted.gap - 0.02, distorted.gap + ' vs ' + undistorted.gap);
+        // a mode that does not move the atoms
+        assert.equal(frozenPhononStructure(structure, { q: [0, 0, 0], vectors: [[[0, 0], [0, 0], [0, 0]], [[0, 0], [0, 0], [0, 0]]] }, 0.1, [1, 1, 1]), null);
     });
 
     it('names the elements it has no term values for', () => {
