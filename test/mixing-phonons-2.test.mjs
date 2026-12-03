@@ -786,6 +786,38 @@ describe('corundum mixing', () => {
     });
 });
 
+describe('mixing on a common cell: sites that nearly coincide', () => {
+    it('makes one site of two atoms of different materials that lie on top of each other', async () => {
+        // SrUO4 (uranyl groups: a strongly distorted fluorite) and Ag3YCl6 on the
+        // close-packed grid: an O site of one and an Ag site of the other lie 0.013 A
+        // apart. As two sites their dipole-dipole term was huge, and its rounding errors
+        // kept the acoustic modes about 1 cm-1 away from zero.
+        let sruo4 = endpoint('phonondb-SrUO4-mp-36329.json.gz', 'SrUO4');
+        let ag3ycl6 = endpoint('phonondb-Ag3YCl6-mp-35906.json.gz', 'Ag3YCl6');
+        let options = { vectors: false, weights: false };
+        let sampled = sampleMixingPair(sruo4, ag3ycl6);
+        let reversed = sampleMixingPair(ag3ycl6, sruo4);
+        for (let union of [sampled.union, reversed.union]) {
+            // 74 grid sites, of which 10 are shared; the two that coincide become one
+            assert.equal(union.map1.length, 73);
+            assert.equal(union.map1.filter((i, s) => i >= 0 && union.map2[s] >= 0).length, 11);
+        }
+        let mixed = await computeMixedPhonon(sampled, 0.5, 0.5, options);
+        let gamma = sampled.qpoints.findIndex((q) => q.every((v) => Math.abs(v) < 1e-9));
+        let near = mixed.eigenvalues[gamma].map(Math.abs).sort((p, q) => p - q);
+        assert.ok(near[2] < 0.05, String(near[2]));
+        let mirrored = await computeMixedPhonon(reversed, 0.5, 0.5, options);
+        // the same mixture with the materials swapped (the acoustic modes aside)
+        let worst = 0;
+        mixed.eigenvalues.forEach((row, k) => row.forEach((v, n) => {
+            if (Math.abs(v) > 1) {
+                worst = Math.max(worst, Math.abs(v - mirrored.eigenvalues[k][n]));
+            }
+        }));
+        assert.ok(worst < 1e-3, String(worst));
+    });
+});
+
 describe('Materials Project paths related by time reversal', () => {
     it('mixes two files whose paths run in opposite halves (q -> -q)', async () => {
         // a Materials Project file and its own image under q -> -q (D(-q) = D(q)^*): before,

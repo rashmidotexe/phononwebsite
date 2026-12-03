@@ -4711,6 +4711,7 @@ function prepareWorldPair(endpoint1, endpoint2) {
             map2.push(i);
         }
     });
+    mergeCoincidentSites(map1, map2, p1.info.positions, positions2, p1.info.cell, p2.info.cell);
     return {
         endpoint1: p1.endpoint,
         endpoint2: p2.endpoint,
@@ -4731,6 +4732,63 @@ function prepareWorldPair(endpoint1, endpoint2) {
                 variants: [best.option.variant1 || 0, best.option.variant2 || 0] },
         },
     };
+}
+
+// sites filled in only one material each that are closer than this (Angstrom) are one site
+const COINCIDENT_SITE_DISTANCE = 0.25;
+
+function mergeCoincidentSites(map1, map2, positions1, positions2, cell1, cell2) {
+    /*
+    A site filled only in material 1 and one filled only in material 2 that lie
+    (nearly) on top of each other are made one shared site: on the grid they are
+    different sites, but a strongly distorted cell can move an atom next to a site of
+    the other material. Kept apart, the two atoms would interact at a tiny distance:
+    their dipole-dipole term is then huge and its rounding errors keep the acoustic
+    modes away from zero at Gamma. The closest pairs are merged first; the distance is
+    measured in both cells, so that the result does not depend on the order of the
+    materials. map1, map2 and positions2 are changed in place.
+    */
+    let only1 = [];
+    let only2 = [];
+    map1.forEach((i, s) => {
+        if (map2[s] < 0) {
+            only1.push(s);
+        } else if (i < 0) {
+            only2.push(s);
+        }
+    });
+    let length = (d, cell) => Math.hypot(...[0, 1, 2].map((k) => d[0] * cell[0][k] + d[1] * cell[1][k] + d[2] * cell[2][k]));
+    let close = [];
+    for (let s1 of only1) {
+        let a = positions1[map1[s1]];
+        for (let s2 of only2) {
+            let b = positions2[map2[s2]];
+            let d = a.map((v, k) => b[k] - v - Math.round(b[k] - v));
+            let distance = Math.max(length(d, cell1), length(d, cell2));
+            if (distance < COINCIDENT_SITE_DISTANCE) {
+                close.push([distance, s1, s2]);
+            }
+        }
+    }
+    close.sort((p, q) => p[0] - q[0] || p[1] - q[1] || p[2] - q[2]);
+    let used = new Set();
+    let removed = [];
+    for (let [, s1, s2] of close) {
+        if (used.has(s1) || used.has(s2)) {
+            continue;
+        }
+        used.add(s1);
+        used.add(s2);
+        let i = map2[s2];
+        let target = positions1[map1[s1]];
+        positions2[i] = positions2[i].map((v, k) => v - Math.round(v - target[k]));
+        map2[s1] = i;
+        removed.push(s2);
+    }
+    removed.sort((p, q) => q - p).forEach((s) => {
+        map1.splice(s, 1);
+        map2.splice(s, 1);
+    });
 }
 
 function lineParameter(segment, q) {
