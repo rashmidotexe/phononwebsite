@@ -3,8 +3,8 @@ Worker of the mixing page (see mixingjobs.js). It holds one sampled pair and
 answers:
 
     { id, type: 'pair', raws, entries, dielectrics, options } -> { type: 'pair', result: { summary, reference } }
-    { id, type: 'mix', x, massFraction }              -> { type: 'mix', packed }
-                                                         (the bands: frequencies and mode weights)
+    { id, type: 'mix', x, massFraction, weights }     -> { type: 'mix', packed }
+                                                         (the bands: frequencies, and mode weights unless weights: false)
     { id, type: 'vectors', x, massFraction, k, after } -> { type: 'vectors', flat, nmodes, natoms }
                                                          (the displacements at q-point k; dropped
                                                          once a step newer than mix `after` starts)
@@ -73,7 +73,7 @@ async function mix(message) {
         throw new Error('No pair of materials to mix');
     }
     let data = await computeMixedPhonon(sampled, message.x, message.massFraction,
-        { vectors: false, progress: progressFor(message.id, true) });
+        { vectors: false, weights: message.weights !== false, progress: progressFor(message.id, true) });
     let packed = packMixedData(data);
     self.postMessage({ id: message.id, type: 'mix', packed: packed },
         [packed.eigenvalues.buffer, packed.vectors.buffer, packed.weights.buffer]);

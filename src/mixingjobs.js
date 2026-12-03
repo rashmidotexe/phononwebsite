@@ -205,10 +205,11 @@ class InlineMixing {
         return { summary: pair.summary, reference: pair.reference };
     }
 
-    async mix(x, massFraction, onProgress) {
-        // the bands: frequencies and mode weights, no displacements (vectors())
+    async mix(x, massFraction, onProgress, weights = true) {
+        // the bands: frequencies and (weights) mode weights, no displacements (vectors())
         return computeMixedPhonon(this.sampled, x, massFraction, {
             vectors: false,
+            weights: weights,
             progress: (done, total) => onProgress && onProgress(done, total),
         });
     }
@@ -286,8 +287,8 @@ class WorkerMixing {
         return this.request({ type: 'pair', raws: raws, entries: entries, dielectrics: dielectrics, options: options }, onProgress);
     }
 
-    mix(x, massFraction, onProgress) {
-        let promise = this.request({ type: 'mix', x: x, massFraction: massFraction }, onProgress);
+    mix(x, massFraction, onProgress, weights = true) {
+        let promise = this.request({ type: 'mix', x: x, massFraction: massFraction, weights: weights }, onProgress);
         this.running = this.nextId;
         return promise;
     }

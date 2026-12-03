@@ -109,4 +109,22 @@ describe('mixing off the main thread', () => {
         assert.equal(packed.weights.length, bands.eigenvalues.length * bands.eigenvalues[0].length * numbers.length);
         assert.deepEqual(unpackMixedData(structuredClone(packed)), bands);
     });
+
+    it('computes the eigenvalues alone when the mode weights are not wanted', async () => {
+        let sampled = samplePair(RAWS, ENTRIES, [null, null]);
+        let bands = await computeMixedPhonon(sampled, 0.4, 0.4, { vectors: false });
+        let values = await computeMixedPhonon(sampled, 0.4, 0.4, { vectors: false, weights: false });
+        assert.equal(values.mode_weights, null);
+        assert.ok(values.vectors.every((modes) => modes.length === 0));
+        values.eigenvalues.forEach((row, k) => row.forEach((w, n) => assert.ok(Math.abs(w - bands.eigenvalues[k][n]) < 1e-6)));
+        let packed = packMixedData(values);
+        assert.equal(packed.weights.length, 0);
+        assert.deepEqual(unpackMixedData(structuredClone(packed)), values);
+        // the runner passes the choice on
+        let runner = createMixingRunner();
+        await runner.setPair(RAWS, ENTRIES, [null, null], {});
+        assert.equal((await runner.mix(0.4, 0.4, null, false)).mode_weights, null);
+        assert.ok((await runner.mix(0.4, 0.4, null, true)).mode_weights);
+        runner.dispose();
+    });
 });

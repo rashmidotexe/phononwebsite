@@ -1602,13 +1602,15 @@ export class MixingWebpage extends PhononWebpage {
                 return;
             }
             running.started = Date.now();
+            // the mode weights need every eigenvector: only when they are shown (the
+            // eigenvalues alone are several times faster for a large cell)
             let data = await this.mixer.mix(x, massFraction, (done, total) => {
                 running.done = done;
                 running.total = total;
                 if (token === this.mixToken) {
                     this.setMixProgress(pairShare + (1 - pairShare) * done / total);
                 }
-            });
+            }, this.showModeWeightsOnPlot);
             if (token !== this.mixToken) {
                 return;
             }
@@ -1658,6 +1660,28 @@ export class MixingWebpage extends PhononWebpage {
                 }
             }
         }
+    }
+
+    setModeWeightsToggle(dom_checkbox) {
+        /*
+        as on the phonon page; a mixture computed without the mode weights (the box
+        was off) is computed again with them when the box is ticked
+        */
+        super.setModeWeightsToggle(dom_checkbox);
+        if (!dom_checkbox || !dom_checkbox.length) {
+            return;
+        }
+        dom_checkbox.off('change');
+        dom_checkbox.on('change', () => {
+            this.showModeWeightsOnPlot = !!dom_checkbox.prop('checked');
+            if (this.showModeWeightsOnPlot && this.phonon && this.phonon.mixedWithoutWeights) {
+                this.refreshMixing(false);
+                return;
+            }
+            this.runWithProgressFeedback(() => {
+                this.refreshDispersionAppearance();
+            });
+        });
     }
 
     attachMixedVectors(phonon, data, x, massFraction) {
@@ -1738,6 +1762,8 @@ export class MixingWebpage extends PhononWebpage {
             return false;
         };
         phonon.ensureAllEigenvectors = () => false;
+        // computed without the mode weights (setModeWeightsToggle computes them)
+        phonon.mixedWithoutWeights = !data.mode_weights;
         if (data.mode_weights) {
             // in the order of the atom types in phonon.atom_numbers, as
             // PhononHighcharts.ensureAtomTypeWeights builds it from the displacements

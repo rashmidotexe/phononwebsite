@@ -5059,9 +5059,12 @@ async function solveAlongPath(qpoints, build, correctionFor, options, displace, 
     none (the band plot: frequencies and weights only, a fraction of the memory);
     a q index k, only that q-point (its frequencies and displacements; the other
     entries left empty). weights[k][n][t]: the share of atom type t in mode n.
+    options.weights: false, no weights either (with options.vectors false: the
+    eigenvalues alone, several times faster for a large cell).
     */
     let only = typeof options.vectors === 'number' ? options.vectors : -1;
     let keepVectors = only >= 0 || options.vectors === undefined || options.vectors === true;
+    let keepWeights = only < 0 && options.weights !== false;
     let nq = qpoints.length;
     let indices = only >= 0 ? [only] : qpoints.map((_, k) => k);
     let report = progressReporter(options, 2 * indices.length);
@@ -5075,7 +5078,7 @@ async function solveAlongPath(qpoints, build, correctionFor, options, displace, 
     let ngroups = groups.reduce((most, t) => Math.max(most, t + 1), 0);
     let eigenvalues = qpoints.map(() => []);
     let vectors = qpoints.map(() => []);
-    let weights = only >= 0 ? null : [];
+    let weights = keepWeights ? [] : null;
     for (let i = 0; i < indices.length; i++) {
         let k = indices[i];
         let matrix = k === gamma && gammaMatrix ? gammaMatrix : build(k);
@@ -5086,9 +5089,13 @@ async function solveAlongPath(qpoints, build, correctionFor, options, displace, 
             correct(matrix, qpoints[k]);
         }
         await report(2 * i + 1);
-        let solution = await diagonalize(matrix, 'flat');
+        let solution = await diagonalize(matrix, keepVectors || weights ? 'flat' : 'none');
         matrix = null;
         eigenvalues[k] = solution.frequencies;
+        if (!solution.vectors) {
+            await report(2 * i + 2);
+            continue;
+        }
         let flat = solution.vectors;
         let size = solution.frequencies.length;
         let natoms = size / 3;
@@ -5716,7 +5723,7 @@ export async function computeMixedPhonon(sampled, x, massFraction = x, options =
 
     options.vectors (see solveAlongPath): the displacements at every q-point (left
     out), none (false: the bands of the page, with mode_weights), or those of one
-    q index only.
+    q index only. options.weights: false, no mode_weights (the eigenvalues alone).
     */
     if (sampled.union) {
         return computeUnionMixedPhonon(sampled, x, massFraction, options);
