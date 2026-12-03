@@ -102,8 +102,27 @@ export class PhononJson {
     }
 
     async yieldForRuntimeSolve() {
-        if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
-            await new Promise((resolve) => window.requestAnimationFrame(() => resolve()));
+        /*
+        let the page handle input and repaint between chunks of the solve, with a
+        task rather than an animation frame: a frame waits for the next repaint
+        (16 ms at 60 Hz, and not at all in a background tab), and those waits were
+        most of the load time of a small cell (0.7 s of which 0.6 s waiting, for 126
+        q-points)
+        */
+        if (typeof scheduler !== 'undefined' && typeof scheduler.yield === 'function') {
+            await scheduler.yield();
+            return;
+        }
+        if (typeof MessageChannel === 'function') {
+            // not clamped to 4 ms like nested timeouts
+            await new Promise((resolve) => {
+                let channel = new MessageChannel();
+                channel.port1.onmessage = () => {
+                    channel.port1.close();
+                    resolve();
+                };
+                channel.port2.postMessage(null);
+            });
             return;
         }
         await new Promise((resolve) => setTimeout(resolve, 0));
