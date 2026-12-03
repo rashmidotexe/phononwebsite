@@ -11,6 +11,7 @@ import {
     unsupportedElements,
     commensurateSupercell,
     frozenPhononStructure,
+    frozenPhononShifts,
     supercellPath,
 } from '../src/tightbinding.js';
 
@@ -119,6 +120,29 @@ describe('tight-binding bands (Harrison sp3, nearest neighbours)', () => {
         assert.ok(distorted.gap < undistorted.gap - 0.02, distorted.gap + ' vs ' + undistorted.gap);
         // a mode that does not move the atoms
         assert.equal(frozenPhononStructure(structure, { q: [0, 0, 0], vectors: [[[0, 0], [0, 0], [0, 0]], [[0, 0], [0, 0], [0, 0]]] }, 0.1, [1, 1, 1]), null);
+    });
+
+    it('measures the band-edge shifts of a frozen mode in both directions, reusing the reference', async () => {
+        let si = read('data/mixing/phonondb/mp-149.json.gz');
+        let structure = Object.assign({ reduced: si.atom_pos_red }, structureOf(si));
+        let optical = { q: [0, 0, 0], vectors: [[[1, 0], [0, 0], [0, 0]], [[-1, 0], [0, 0], [0, 0]]], atomPhase: true };
+        let result = await frozenPhononShifts(structure, optical, 0.05, [1, 1, 1], si.qpoints);
+        let [plus, minus] = result.shifts;
+        assert.equal(plus.amplitude, 0.05);
+        assert.equal(minus.amplitude, -0.05);
+        // the top of the valence band rises with the optical phonon, whichever way
+        assert.ok(plus.dvbm > 0.5 && minus.dvbm > 0.5, plus.dvbm + ' ' + minus.dvbm);
+        assert.ok(Math.abs(plus.dvbm - minus.dvbm) < 1e-9);
+        assert.ok(Math.abs(plus.dgap - (plus.dcbm - plus.dvbm)) < 1e-9);
+        // the same numbers as the bands of the frozen structure itself
+        let frozen = frozenPhononStructure(structure, optical, 0.05, [1, 1, 1]);
+        let bands = await computeTightBindingBands(buildTightBindingModel(frozen, { displacements: frozen.displacements }), si.qpoints);
+        assert.ok(Math.abs(bands.gap - plus.gap) < 1e-9);
+        // a second mode on the same supercell reuses the reference
+        let again = await frozenPhononShifts(structure, optical, 0.05, [1, 1, 1], si.qpoints, { reference: result.reference });
+        assert.equal(again.reference, result.reference);
+        // cancelled: null
+        assert.equal(await frozenPhononShifts(structure, optical, 0.05, [1, 1, 1], si.qpoints, { cancelled: () => true }), null);
     });
 
     it('names the elements it has no term values for', () => {

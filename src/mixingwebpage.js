@@ -16,8 +16,13 @@ import {
     MAX_TIGHT_BINDING_ATOMS,
     commensurateSupercell,
     frozenPhononStructure,
+    frozenPhononShifts,
     supercellPath,
 } from './tightbinding.js';
+
+const ELPH_BUTTON = "Rank the phonons by their effect on the bands";
+// the largest displacement of the table when the frozen-phonon slider is at 0
+const ELPH_AMPLITUDE = 0.05;
 import { loadMaterialsProjectDielectric } from './mpdielectric.js';
 import * as utils from './utils.js';
 
@@ -187,6 +192,206 @@ export class MixingWebpage extends PhononWebpage {
         this.electronicToken = 0;
         // the bands of the undistorted supercell, kept while the amplitude changes
         this.electronicReference = null;
+        // the electron-phonon table: { phonon, hopping, amplitude, rows, running }
+        this.elph = null;
+        this.elphToken = 0;
+    }
+
+    setElectronPhononInput(dom_block, dom_button, dom_status, dom_table) {
+        /*
+        the table of the phonons at the labelled points of the path ranked by how
+        much they move the band gap when frozen in; a row selects and freezes its mode
+        */
+        this.dom_elph_block = dom_block;
+        this.dom_elph_button = dom_button;
+        this.dom_elph_status = dom_status;
+        this.dom_elph_table = dom_table;
+        dom_button.text(ELPH_BUTTON);
+        dom_button.on('click', () => this.computeElectronPhononTable());
+        dom_table.on('click', 'tr[data-k]', (event) => {
+            let row = event.currentTarget;
+            this.freezeMode(Number(row.dataset.k), Number(row.dataset.n), Number(row.dataset.amplitude));
+        });
+    }
+
+    resetElectronPhononTable() {
+        // a new structure or hopping: the table no longer applies (a running one stops)
+        this.elphToken += 1;
+        this.elph = null;
+        if (this.dom_elph_table) {
+            this.dom_elph_table.empty();
+            this.dom_elph_status.html("");
+            this.dom_elph_button.text(ELPH_BUTTON);
+        }
+    }
+
+    freezeMode(k, n, amplitude) {
+        this.frozenAmplitude = amplitude;
+        if (this.dom_frozen_range) {
+            this.dom_frozen_range.val(amplitude);
+        }
+        this.selectModeByBandIndex(k, n, true);
+        this.drawElectronPhononTable();
+    }
+
+    async modeVectorsAt(phonon, k) {
+        // the displacements of all modes at q-point k
+        if (typeof phonon.computeQpointEigenvectors === 'function') {
+            return phonon.computeQpointEigenvectors(k);
+        }
+        return phonon.vec ? phonon.vec[k] : null;
+    }
+
+    async computeElectronPhononTable() {
+        if (this.elph && this.elph.running) {
+            // a second click stops it, keeping the rows so far
+            this.elphToken += 1;
+            this.elph.running = false;
+            this.dom_elph_button.text(ELPH_BUTTON);
+            this.dom_elph_status.html(this.describeElectronPhononTable(true));
+            return;
+        }
+        let phonon = this.phonon;
+        let input = this.getElectronicStructure();
+        if (!phonon || !input.structure) {
+            return;
+        }
+        let token = ++this.elphToken;
+        let cancelled = () => token !== this.elphToken || this.phonon !== phonon;
+        let hopping = this.hopping;
+        let amplitude = Math.abs(this.frozenAmplitude) >= 0.01 ? Math.abs(this.frozenAmplitude) : ELPH_AMPLITUDE;
+        let natoms = input.structure.species.length;
+        // each labelled point of the path once, the cheapest (smallest supercell) first
+        let points = [];
+        let seen = new Set();
+        phonon.kpoints.forEach((q, k) => {
+            let label = this.qpointLabel(phonon, k);
+            if (!label || seen.has(label)) {
+                return;
+            }
+            seen.add(label);
+            let supercell = commensurateSupercell(q);
+            let atoms = supercell ? supercell[0] * supercell[1] * supercell[2] * natoms : Infinity;
+            points.push({ k: k, q: q, label: label, supercell: supercell, atoms: atoms });
+        });
+        let todo = points.filter((point) => point.atoms <= MAX_TIGHT_BINDING_ATOMS).sort((a, b) => a.atoms - b.atoms);
+        let skipped = points.filter((point) => point.atoms > MAX_TIGHT_BINDING_ATOMS).map((point) => point.label);
+        let isGamma = (q) => q.every((value) => Math.abs(value) < 1e-9);
+        // a mode at Gamma below this (cm-1) is acoustic: a rigid translation, no change
+        const ACOUSTIC = 10;
+        let wanted = (point, n) => !(isGamma(point.q) && Math.abs(phonon.eigenvalues[point.k][n]) < ACOUSTIC);
+        let total = todo.reduce((sum, point) =>
+            sum + phonon.eigenvalues[point.k].filter((value, n) => wanted(point, n)).length, 0);
+        this.elph = {
+            phonon: phonon, hopping: hopping, amplitude: amplitude, rows: [], running: true,
+            skipped: skipped, done: 0, total: total,
+        };
+        let elph = this.elph;
+        this.dom_elph_button.text("Stop");
+        this.drawElectronPhononTable();
+        let structure = Object.assign({ reduced: phonon.atom_pos_red }, input.structure);
+        try {
+            for (let point of todo) {
+                let modes = await this.modeVectorsAt(phonon, point.k);
+                if (cancelled()) {
+                    return;
+                }
+                let reference = null;
+                let order = this.getEnergyOrderedBandIndices(point.k);
+                for (let rank = 0; rank < order.length; rank++) {
+                    let n = order[rank];
+                    if (!wanted(point, n)) {
+                        continue;
+                    }
+                    this.dom_elph_status.html("Computing mode " + (elph.done + 1) + " of " + elph.total +
+                        " (mode " + (rank + 1) + " at " + point.label + ", a " + point.atoms + "-atom cell) …");
+                    let result = await frozenPhononShifts(structure,
+                        { q: point.q, vectors: modes[n], atomPhase: !!phonon.addatomphase },
+                        amplitude, point.supercell, phonon.kpoints,
+                        { x: input.x, hopping: hopping, reference: reference, cancelled: cancelled });
+                    if (!result || cancelled()) {
+                        return;
+                    }
+                    reference = result.reference;
+                    elph.done += 1;
+                    if (!result.shifts) {
+                        continue;
+                    }
+                    // the half period that moves the gap more
+                    let size = (shift) => (shift.dgap === null ? 0 : Math.abs(shift.dgap));
+                    let [plus, minus] = result.shifts;
+                    elph.rows.push({
+                        k: point.k, n: n, label: point.label, rank: rank + 1, atoms: point.atoms,
+                        frequency: phonon.eigenvalues[point.k][n],
+                        shift: size(minus) > size(plus) + 1e-6 ? minus : plus,
+                    });
+                    this.drawElectronPhononTable();
+                }
+            }
+        } catch (error) {
+            if (!cancelled()) {
+                console.error(error);
+                this.dom_elph_status.html("the table could not be computed");
+            }
+            return;
+        } finally {
+            if (token === this.elphToken) {
+                elph.running = false;
+                this.dom_elph_button.text(ELPH_BUTTON);
+            }
+        }
+        if (token === this.elphToken) {
+            this.dom_elph_status.html(this.describeElectronPhononTable(false));
+        }
+    }
+
+    describeElectronPhononTable(stopped) {
+        let elph = this.elph;
+        if (!elph) {
+            return "";
+        }
+        let text = (stopped ? "Stopped after " + elph.done + " of " + elph.total + " modes. " : "") +
+            "Each mode is frozen in with a largest displacement of " + elph.amplitude.toFixed(2) +
+            " Å, in both directions; the direction u that changes the band gap more is listed, largest change first. " +
+            "Changes of the band gap, the valence-band top (VB) and the conduction-band bottom (CB) are in eV " +
+            "against the undistorted structure, at " + Math.round(elph.hopping * 100) + " % hopping. " +
+            "Acoustic modes at Γ only move the crystal and are left out. Click a row to show the mode.";
+        if (elph.skipped.length) {
+            text += " Not included: " + elph.skipped.join(", ") + " (the supercell would have more than " +
+                MAX_TIGHT_BINDING_ATOMS + " atoms).";
+        }
+        return text;
+    }
+
+    drawElectronPhononTable() {
+        let elph = this.elph;
+        let table = this.dom_elph_table;
+        if (!table) {
+            return;
+        }
+        table.empty();
+        if (!elph || !elph.rows.length) {
+            return;
+        }
+        let signed = (value) => (value === null ? "–" : Math.abs(value) < 0.005 ? "0.00"
+            : (value > 0 ? "+" : "−") + Math.abs(value).toFixed(2));
+        let size = (row) => (row.shift.dgap === null ? -1 : Math.abs(row.shift.dgap));
+        let rows = elph.rows.slice().sort((a, b) => size(b) - size(a));
+        let html = "<thead><tr><th>q</th><th>mode</th><th>cm<sup>-1</sup></th>" +
+            "<th>u (Å)</th><th>Δ gap</th><th>Δ VB top</th><th>Δ CB bottom</th></tr></thead><tbody>";
+        rows.forEach((row) => {
+            let selected = row.k === this.k && row.n === this.n && Math.abs(this.frozenAmplitude - row.shift.amplitude) < 1e-9;
+            html += '<tr data-k="' + row.k + '" data-n="' + row.n + '" data-amplitude="' + row.shift.amplitude + '"' +
+                (selected ? ' class="selected"' : '') + '>' +
+                "<td>" + row.label + "</td>" +
+                "<td>" + row.rank + "</td>" +
+                "<td>" + Math.round(row.frequency) + "</td>" +
+                "<td>" + signed(row.shift.amplitude) + "</td>" +
+                "<td>" + signed(row.shift.dgap) + "</td>" +
+                "<td>" + signed(row.shift.dvbm) + "</td>" +
+                "<td>" + signed(row.shift.dcbm) + "</td></tr>";
+        });
+        table.html(html + "</tbody>");
     }
 
     setElectronicInput(dom_chart, dom_range, dom_value, dom_note, dom_frozen_range, dom_frozen_value) {
@@ -210,6 +415,9 @@ export class MixingWebpage extends PhononWebpage {
             dom_frozen_range.on('input', () => {
                 this.frozenAmplitude = Number(dom_frozen_range.val());
                 this.updateElectronicBands();
+                if (this.elph && this.elph.rows.length) {
+                    this.drawElectronPhononTable();
+                }
             });
             this.frozenAmplitude = Number(dom_frozen_range.val());
         }
@@ -226,6 +434,9 @@ export class MixingWebpage extends PhononWebpage {
         super.selectModeByBandIndex(k, n, syncChart);
         // the frozen phonon is the selected mode
         this.updateElectronicBands();
+        if (this.elph && this.elph.rows.length) {
+            this.drawElectronPhononTable();
+        }
     }
 
     getElectronicStructure() {
@@ -342,6 +553,9 @@ export class MixingWebpage extends PhononWebpage {
             return;
         }
         this.electronicKey = key;
+        if (this.elph && (this.elph.phonon !== phonon || this.elph.hopping !== hopping)) {
+            this.resetElectronPhononTable();
+        }
         let token = ++this.electronicToken;
         let cancelled = () => token !== this.electronicToken;
         let percent = Math.round(hopping * 100);
@@ -355,9 +569,15 @@ export class MixingWebpage extends PhononWebpage {
             }
             this.dom_electronic_chart.hide();
             this.dom_electronic_note.text("");
+            if (this.dom_elph_block) {
+                this.dom_elph_block.hide();
+            }
             return;
         }
         ranges.forEach((range) => range.prop('disabled', false));
+        if (this.dom_elph_block) {
+            this.dom_elph_block.show();
+        }
         let mode = this.describeSelectedMode(phonon);
         let frozen = amplitude ? this.getFrozenPhonon(phonon, input) : null;
         if (this.dom_frozen_value) {
@@ -427,7 +647,7 @@ export class MixingWebpage extends PhononWebpage {
     }
 
     describeFrozenPhonon(mode, amplitude, frozen, bands, reference) {
-        let signed = (value) => (value >= 0 ? "+" : "−") + Math.abs(value).toFixed(2);
+        let signed = (value) => (Math.abs(value) < 0.005 ? "0.00" : (value > 0 ? "+" : "−") + Math.abs(value).toFixed(2));
         let gap = (value) => (value === null ? "–" : value <= 0.005 ? "0" : value.toFixed(2));
         let [n1, n2, n3] = frozen.supercell;
         let text = mode + " frozen in, largest displacement " + signed(amplitude) + " Å" +
@@ -1462,6 +1682,29 @@ export class MixingWebpage extends PhononWebpage {
             return still;
         });
         let mixer = this.mixer;
+        // unit norm per mode, as PhononJson.normalizeEigenvectors
+        let normalize = (modes) => {
+            modes.forEach((atoms) => {
+                let norm = 0;
+                atoms.forEach((axes) => axes.forEach((c) => { norm += c[0] * c[0] + c[1] * c[1]; }));
+                if (norm > 0) {
+                    let scale = 1 / Math.sqrt(norm);
+                    atoms.forEach((axes) => axes.forEach((c) => { c[0] *= scale; c[1] *= scale; }));
+                }
+            });
+            return modes;
+        };
+        // the displacements of any q-point, outside the cache of those shown (the
+        // electron-phonon table goes through several q-points)
+        phonon.computeQpointEigenvectors = (k) => {
+            if (ready.has(k)) {
+                return Promise.resolve(phonon.vec[k]);
+            }
+            if (!mixer || !mixer.vectors) {
+                return Promise.reject(new Error('No displacements for this q-point'));
+            }
+            return mixer.vectors(x, massFraction, k).then(normalize);
+        };
         phonon.ensureQpointEigenvectors = (k) => {
             if (ready.has(k)) {
                 return true;
@@ -1475,15 +1718,7 @@ export class MixingWebpage extends PhononWebpage {
                 if (this.phonon !== phonon) {
                     return;
                 }
-                // unit norm per mode, as PhononJson.normalizeEigenvectors
-                modes.forEach((atoms) => {
-                    let norm = 0;
-                    atoms.forEach((axes) => axes.forEach((c) => { norm += c[0] * c[0] + c[1] * c[1]; }));
-                    if (norm > 0) {
-                        let scale = 1 / Math.sqrt(norm);
-                        atoms.forEach((axes) => axes.forEach((c) => { c[0] *= scale; c[1] *= scale; }));
-                    }
-                });
+                normalize(modes);
                 if (ready.size >= KEEP) {
                     let oldest = ready.values().next().value;
                     ready.delete(oldest);

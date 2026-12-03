@@ -66,41 +66,56 @@ function cross(a, b) {
 function neighbourBonds(lattice, positions) {
     /*
     bonds i -> j + R (R in lattice vectors) of length up to NEIGHBOUR_TOLERANCE times
-    the shortest, found among the images within the range that the shortest
-    distance could need
+    the shortest. The nearest images give an upper bound of the shortest distance,
+    which sets how many cells a bond can span along each axis; the pairs are then
+    scanned without being stored (a 64-atom supercell has about a million)
     */
     let n = positions.length;
     let volume = Math.abs(lattice[0][0] * (lattice[1][1] * lattice[2][2] - lattice[1][2] * lattice[2][1]) -
         lattice[0][1] * (lattice[1][0] * lattice[2][2] - lattice[1][2] * lattice[2][0]) +
         lattice[0][2] * (lattice[1][0] * lattice[2][1] - lattice[1][1] * lattice[2][0]));
-    // spacing of the lattice planes along each axis: how many cells a bond can span
+    // spacing of the lattice planes along each axis
     let spacing = [0, 1, 2].map((i) => {
         let normal = cross(lattice[(i + 1) % 3], lattice[(i + 2) % 3]);
         return volume / Math.hypot(...normal);
     });
-    let candidates = [];
-    let shortest = Infinity;
-    // the shortest bond is no longer than the longest lattice vector
-    let reach = Math.max(...lattice.map((row) => Math.hypot(...row)));
-    let range = spacing.map((d) => Math.ceil(reach * NEIGHBOUR_TOLERANCE / d) + 1);
-    for (let a = 0; a < n; a++) {
-        for (let b = 0; b < n; b++) {
-            for (let i = -range[0]; i <= range[0]; i++) {
-                for (let j = -range[1]; j <= range[1]; j++) {
-                    for (let k = -range[2]; k <= range[2]; k++) {
-                        let v = [0, 1, 2].map((c) => positions[b][c] + i * lattice[0][c] + j * lattice[1][c] + k * lattice[2][c] - positions[a][c]);
-                        let d = Math.hypot(v[0], v[1], v[2]);
-                        if (d < 1e-6) {
-                            continue;
+    let scan = (range, visit) => {
+        for (let a = 0; a < n; a++) {
+            for (let b = 0; b < n; b++) {
+                let dx = positions[b][0] - positions[a][0];
+                let dy = positions[b][1] - positions[a][1];
+                let dz = positions[b][2] - positions[a][2];
+                for (let i = -range[0]; i <= range[0]; i++) {
+                    for (let j = -range[1]; j <= range[1]; j++) {
+                        for (let k = -range[2]; k <= range[2]; k++) {
+                            let x = dx + i * lattice[0][0] + j * lattice[1][0] + k * lattice[2][0];
+                            let y = dy + i * lattice[0][1] + j * lattice[1][1] + k * lattice[2][1];
+                            let z = dz + i * lattice[0][2] + j * lattice[1][2] + k * lattice[2][2];
+                            let d = Math.sqrt(x * x + y * y + z * z);
+                            if (d > 1e-6) {
+                                visit(a, b, i, j, k, x, y, z, d);
+                            }
                         }
-                        candidates.push({ a: a, b: b, R: [i, j, k], v: v, d: d });
-                        shortest = Math.min(shortest, d);
                     }
                 }
             }
         }
-    }
-    return candidates.filter((bond) => bond.d <= shortest * NEIGHBOUR_TOLERANCE);
+    };
+    let bound = Infinity;
+    scan([1, 1, 1], (a, b, i, j, k, x, y, z, d) => { bound = Math.min(bound, d); });
+    // a bond no longer than bound * tolerance spans at most this many cells (plus
+    // one for positions anywhere in the cell)
+    let range = spacing.map((d) => Math.ceil(bound * NEIGHBOUR_TOLERANCE / d) + 1);
+    let shortest = Infinity;
+    scan(range, (a, b, i, j, k, x, y, z, d) => { shortest = Math.min(shortest, d); });
+    let cutoff = shortest * NEIGHBOUR_TOLERANCE;
+    let bonds = [];
+    scan(range, (a, b, i, j, k, x, y, z, d) => {
+        if (d <= cutoff) {
+            bonds.push({ a: a, b: b, R: [i, j, k], v: [x, y, z], d: d });
+        }
+    });
+    return bonds;
 }
 
 function slaterKoster(v, d, factor) {
@@ -176,6 +191,25 @@ function hamiltonian(model, q) {
     return { real: real, imag: imag };
 }
 
+// a long computation lets the page handle input and repaint about this often
+const YIELD_MS = 30;
+
+function yieldToPage() {
+    // a task, not an animation frame (which waits for a repaint, or forever in a
+    // background tab); not clamped like nested timeouts
+    if (typeof MessageChannel === 'function') {
+        return new Promise((resolve) => {
+            let channel = new MessageChannel();
+            channel.port1.onmessage = () => {
+                channel.port1.close();
+                resolve();
+            };
+            channel.port2.postMessage(null);
+        });
+    }
+    return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
 export async function computeTightBindingBands(model, qpoints, options = {}) {
     /*
     the bands along the path (qpoints in reduced coordinates of the reciprocal
@@ -187,13 +221,36 @@ export async function computeTightBindingBands(model, qpoints, options = {}) {
     before each q-point; the result is null when it returns true.
     */
     let raw = [];
+    let lastYield = Date.now();
+    // q and q + G give the same H (the cell gauge), and -q its complex conjugate:
+    // the same energies. In a supercell many points of the path coincide so
+    // (126 -> 78 for the 64-atom cell of the W point of silicon)
+    let solved = new Map();
+    let wrap = (q) => q.map((value) => {
+        let w = Math.round((((value % 1) + 1) % 1) * 1e6) / 1e6;
+        return w === 1 ? 0 : w;
+    }).join(',');
     for (let q of qpoints) {
+        let forward = wrap(q);
+        let backward = wrap(q.map((value) => -value));
+        let key = forward < backward ? forward : backward;
+        if (solved.has(key)) {
+            raw.push(solved.get(key));
+            continue;
+        }
+        if (Date.now() - lastYield > YIELD_MS) {
+            // a slider moved meanwhile can then cancel this computation
+            await yieldToPage();
+            lastYield = Date.now();
+        }
         if (options.cancelled && options.cancelled()) {
             return null;
         }
         let { real, imag } = hamiltonian(model, q);
         let solution = await solveComplexHermitianWithEigenWasm(real, imag, { vectors: 'none' });
-        raw.push(Array.from(solution.values).sort((a, b) => a - b));
+        let values = Array.from(solution.values).sort((a, b) => a - b);
+        solved.set(key, values);
+        raw.push(values);
     }
     let nbands = raw.length ? raw[0].length : 0;
     let filled = Math.round(model.electrons / 2);
@@ -307,4 +364,48 @@ export function frozenPhononStructure(structure, mode, amplitude, supercell) {
 export function supercellPath(qpoints, supercell) {
     // the path in reduced coordinates of the reciprocal lattice of the supercell
     return qpoints.map((q) => q.map((value, axis) => value * supercell[axis]));
+}
+
+export async function frozenPhononShifts(structure, mode, amplitude, supercell, qpoints, options = {}) {
+    /*
+    the change of the band gap and of the two band edges when a mode is frozen in
+    with a largest displacement of +amplitude and of -amplitude (A), against the
+    undistorted supercell. options: x, hopping (as buildTightBindingModel),
+    reference (the bands of the undistorted supercell on this path, to reuse),
+    cancelled (as computeTightBindingBands). Returns { reference, shifts: [+, -] }
+    with each shift { amplitude, gap, dgap, dvbm, dcbm } (eV), null for a mode that
+    does not move the atoms, or null when cancelled.
+    */
+    let path = supercellPath(qpoints, supercell);
+    let modelOptions = { x: options.x || 0, hopping: options.hopping === undefined ? 1 : options.hopping };
+    let reference = options.reference || null;
+    let shifts = [];
+    for (let signed of [amplitude, -amplitude]) {
+        let frozen = frozenPhononStructure(structure, mode, signed, supercell);
+        if (!frozen) {
+            return { reference: reference, shifts: null };
+        }
+        if (!reference) {
+            reference = await computeTightBindingBands(buildTightBindingModel(frozen, modelOptions), path,
+                { cancelled: options.cancelled });
+            if (!reference) {
+                return null;
+            }
+        }
+        let bands = await computeTightBindingBands(
+            buildTightBindingModel(frozen, Object.assign({ displacements: frozen.displacements }, modelOptions)), path,
+            { cancelled: options.cancelled, zero: reference.offset });
+        if (!bands) {
+            return null;
+        }
+        let edges = bands.gap !== null && reference.gap !== null && !bands.fractional;
+        shifts.push({
+            amplitude: signed,
+            gap: bands.gap,
+            dgap: edges ? bands.gap - reference.gap : null,
+            dvbm: edges ? bands.vbm - reference.vbm : null,
+            dcbm: edges ? bands.cbm - reference.cbm : null,
+        });
+    }
+    return { reference: reference, shifts: shifts };
 }

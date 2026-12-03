@@ -20,6 +20,7 @@ initPhononPage(
             p.setCouplingInput($('#coupling_shell'), $('#coupling_range'), $('#coupling_value'));
             p.setElectronicInput($('#electronic-bands'), $('#hopping_range'), $('#hopping_value'), $('#electronic_note'),
                 $('#frozen_range'), $('#frozen_value'));
+            p.setElectronPhononInput($('#elph_block'), $('#elph_button'), $('#elph_status'), $('#elph_table'));
         },
     }
 );

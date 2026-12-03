@@ -68,6 +68,36 @@
             min-height: 320px;
             margin-top: 12px;
         }
+        #elph_block {
+            flex: none;
+            margin-top: 0.8rem;
+            font-size: 0.85em;
+        }
+        #elph_status {
+            opacity: 0.8;
+            margin: 0.3rem 0;
+        }
+        #elph_table {
+            border-collapse: collapse;
+            width: 100%;
+        }
+        #elph_table th, #elph_table td {
+            padding: 2px 6px;
+            text-align: right;
+            border-bottom: 1px solid rgba(128, 128, 128, 0.25);
+        }
+        #elph_table th:first-child, #elph_table td:first-child {
+            text-align: left;
+        }
+        #elph_table tbody tr {
+            cursor: pointer;
+        }
+        #elph_table tbody tr:hover {
+            background: rgba(0, 102, 255, 0.07);
+        }
+        #elph_table tbody tr.selected {
+            background: rgba(0, 102, 255, 0.16);
+        }
         #electronic_note {
             flex: none;
             font-size: 0.8em;
@@ -308,6 +338,11 @@
                 <div id="highcharts"></div>
                 <div id="electronic-bands"></div>
                 <div id="electronic_note"></div>
+                <div id="elph_block">
+                    <button id="elph_button" type="button"></button>
+                    <div id="elph_status"></div>
+                    <table id="elph_table"></table>
+                </div>
                 <div id="raman-spectrum" style="height: 400px; width: 100%; margin-top: 20px;"></div>
             </div>
         </div>
