@@ -312,7 +312,8 @@ function getRealSpaceTerms(payload) {
     the real-space Ewald terms of the payload, cached on it: for every atom pair
     and lattice vector R with d = R + r_j - r_i inside the cutoff, the tensor
     Z_i^T H(d) Z_j / sqrt(m_i m_j) (units of the reciprocal part), and the q = 0
-    row sums that keep the acoustic sum rule
+    row sums that keep the acoustic sum rule. Term t: atoms termI[t], termJ[t],
+    lattice vector vectors[termR[t]], block blocks[9 t .. 9 t + 8].
     */
     if (payload.nac._realSpace) {
         return payload.nac._realSpace;
@@ -323,54 +324,67 @@ function getRealSpaceTerms(payload) {
     let born = nac.born;
     let natoms = positions.length;
     let dielectric = nac.dielectric;
-    let inverse = invert3x3(dielectric);
+    let inv = invert3x3(dielectric);
     let sqrtDet = Math.sqrt(determinant3x3(dielectric));
     // lambda multiplies G without 2 pi: the Gaussian width in real space is 2 pi lambda
     let ewald = 2 * Math.PI * nac.lambda;
     // erfc(4.5) = 2e-10, exp(-4.5^2) = 2e-9: terms beyond are below 1e-9 of the sum
     let yMax = 4.5;
-    // cutoff in the metric d.eps^-1.d; in cartesian length at most yMax/ewald*sqrt(eps_max)
-    let epsMax = Math.max(dielectric[0][0], dielectric[1][1], dielectric[2][2]);
+    // cutoff in the metric d.eps^-1.d; in cartesian length at most yMax/ewald times the
+    // square root of the largest eigenvalue of eps (at most its largest absolute row sum)
+    let epsMax = Math.max.apply(null, dielectric.map((row) => Math.abs(row[0]) + Math.abs(row[1]) + Math.abs(row[2])));
     let reach = (yMax / ewald) * Math.sqrt(epsMax);
     let volume = Math.abs(determinant3x3(lattice));
     let cross = (p, q) => [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]];
-    let maxOffset = 0;
-    for (let i = 0; i < natoms; i++) {
-        for (let j = 0; j < natoms; j++) {
-            let d0 = positions[j][0] - positions[i][0];
-            let d1 = positions[j][1] - positions[i][1];
-            let d2 = positions[j][2] - positions[i][2];
-            maxOffset = Math.max(maxOffset, Math.sqrt(d0 * d0 + d1 * d1 + d2 * d2));
-        }
-    }
-    let span = [0, 1, 2].map((k) => {
+    // how many lattice planes of each family the cutoff spans
+    let planes = [0, 1, 2].map((k) => {
         let normal = cross(lattice[(k + 1) % 3], lattice[(k + 2) % 3]);
-        let height = volume / Math.sqrt(dot3(normal, normal));
-        return Math.ceil((reach + maxOffset) / height);
+        return reach / (volume / Math.sqrt(dot3(normal, normal)));
     });
-    let vectors = [];
-    let terms = [];
+    // d = f L (rows of L the lattice vectors): f = d L^-1
+    let fractional = invert3x3(lattice);
     let scale = nac.unit_conversion;
+    let factor = (ewald * ewald * ewald) / sqrtDet;
+    let invSqrtMass = payload.masses.map((mass) => 1 / Math.sqrt(mass));
     let rowSums = [];
     for (let i = 0; i < natoms; i++) {
         rowSums.push(new Float64Array(9));
     }
-    let inv = inverse;
-    let factor = (ewald * ewald * ewald) / sqrtDet;
+    let vectors = [];
+    let vectorIndex = new Map();
+    let termI = [];
+    let termJ = [];
+    let termR = [];
+    let blocks = [];
     let H = new Float64Array(9);
     let ZH = new Float64Array(9);
-    for (let a = -span[0]; a <= span[0]; a++) {
-        for (let b = -span[1]; b <= span[1]; b++) {
-            for (let c = -span[2]; c <= span[2]; c++) {
-                let R0 = a * lattice[0][0] + b * lattice[1][0] + c * lattice[2][0];
-                let R1 = a * lattice[0][1] + b * lattice[1][1] + c * lattice[2][1];
-                let R2 = a * lattice[0][2] + b * lattice[1][2] + c * lattice[2][2];
-                let index = -1;
-                for (let i = 0; i < natoms; i++) {
-                    for (let j = 0; j < natoms; j++) {
-                        let d0 = R0 + positions[j][0] - positions[i][0];
-                        let d1 = R1 + positions[j][1] - positions[i][1];
-                        let d2 = R2 + positions[j][2] - positions[i][2];
+    for (let i = 0; i < natoms; i++) {
+        let Zi = born[i];
+        for (let j = 0; j < natoms; j++) {
+            let Zj = born[j];
+            let e0 = positions[j][0] - positions[i][0];
+            let e1 = positions[j][1] - positions[i][1];
+            let e2 = positions[j][2] - positions[i][2];
+            // the lattice vectors n L with |f + n| (plane spacing) inside the cutoff on
+            // every axis: the only ones that can bring R + r_j - r_i within reach
+            let lo = [];
+            let hi = [];
+            for (let k = 0; k < 3; k++) {
+                let f = e0 * fractional[0][k] + e1 * fractional[1][k] + e2 * fractional[2][k];
+                lo.push(Math.ceil(-f - planes[k]));
+                hi.push(Math.floor(-f + planes[k]));
+            }
+            let weight = scale * invSqrtMass[i] * invSqrtMass[j];
+            let sumWeight = scale * invSqrtMass[i] * invSqrtMass[i];
+            for (let a = lo[0]; a <= hi[0]; a++) {
+                for (let b = lo[1]; b <= hi[1]; b++) {
+                    for (let c = lo[2]; c <= hi[2]; c++) {
+                        let R0 = a * lattice[0][0] + b * lattice[1][0] + c * lattice[2][0];
+                        let R1 = a * lattice[0][1] + b * lattice[1][1] + c * lattice[2][1];
+                        let R2 = a * lattice[0][2] + b * lattice[1][2] + c * lattice[2][2];
+                        let d0 = R0 + e0;
+                        let d1 = R1 + e1;
+                        let d2 = R2 + e2;
                         let r0 = inv[0][0] * d0 + inv[0][1] * d1 + inv[0][2] * d2;
                         let r1 = inv[1][0] * d0 + inv[1][1] * d1 + inv[1][2] * d2;
                         let r2 = inv[2][0] * d0 + inv[2][1] * d1 + inv[2][2] * d2;
@@ -384,44 +398,55 @@ function getRealSpaceTerms(payload) {
                         let along = (3 * tail / (y * y * y) + gauss * (3 / (y * y) + 2)) / (length * length);
                         let isotropic = tail / (y * y * y) + gauss / (y * y);
                         // H in the cartesian axes, then Z_i^T H Z_j
-                        let reduced = [r0, r1, r2];
-                        for (let p = 0; p < 3; p++) {
-                            for (let r = 0; r < 3; r++) {
-                                H[p * 3 + r] = factor * (along * reduced[p] * reduced[r] - isotropic * inv[p][r]);
-                            }
-                        }
-                        let Zi = born[i];
-                        let Zj = born[j];
+                        H[0] = factor * (along * r0 * r0 - isotropic * inv[0][0]);
+                        H[1] = factor * (along * r0 * r1 - isotropic * inv[0][1]);
+                        H[2] = factor * (along * r0 * r2 - isotropic * inv[0][2]);
+                        H[3] = factor * (along * r1 * r0 - isotropic * inv[1][0]);
+                        H[4] = factor * (along * r1 * r1 - isotropic * inv[1][1]);
+                        H[5] = factor * (along * r1 * r2 - isotropic * inv[1][2]);
+                        H[6] = factor * (along * r2 * r0 - isotropic * inv[2][0]);
+                        H[7] = factor * (along * r2 * r1 - isotropic * inv[2][1]);
+                        H[8] = factor * (along * r2 * r2 - isotropic * inv[2][2]);
                         // (Z_i^T H)[alpha][r]
                         for (let alpha = 0; alpha < 3; alpha++) {
                             for (let r = 0; r < 3; r++) {
                                 ZH[alpha * 3 + r] = Zi[0][alpha] * H[r] + Zi[1][alpha] * H[3 + r] + Zi[2][alpha] * H[6 + r];
                             }
                         }
-                        let block = new Float64Array(9);
-                        let weight = scale / Math.sqrt(payload.masses[i] * payload.masses[j]);
-                        for (let alpha = 0; alpha < 3; alpha++) {
-                            for (let beta = 0; beta < 3; beta++) {
-                                block[alpha * 3 + beta] = (ZH[alpha * 3] * Zj[0][beta] + ZH[alpha * 3 + 1] * Zj[1][beta] +
-                                    ZH[alpha * 3 + 2] * Zj[2][beta]) * weight;
-                            }
-                        }
-                        if (index < 0) {
+                        let key = (a + 1024) * 4194304 + (b + 1024) * 2048 + (c + 1024);
+                        let index = vectorIndex.get(key);
+                        if (index === undefined) {
                             index = vectors.length;
+                            vectorIndex.set(key, index);
                             vectors.push([R0, R1, R2]);
                         }
-                        terms.push({ i: i, j: j, r: index, block: block });
-                        // acoustic sum rule: q = 0 sums with the unweighted charges
-                        let sumWeight = scale / Math.sqrt(payload.masses[i] * payload.masses[i]);
-                        for (let k = 0; k < 9; k++) {
-                            rowSums[i][k] += block[k] / weight * sumWeight;
+                        termI.push(i);
+                        termJ.push(j);
+                        termR.push(index);
+                        let sums = rowSums[i];
+                        for (let alpha = 0; alpha < 3; alpha++) {
+                            for (let beta = 0; beta < 3; beta++) {
+                                let value = ZH[alpha * 3] * Zj[0][beta] + ZH[alpha * 3 + 1] * Zj[1][beta] +
+                                    ZH[alpha * 3 + 2] * Zj[2][beta];
+                                blocks.push(value * weight);
+                                // acoustic sum rule: q = 0 sums with the unweighted charges
+                                sums[alpha * 3 + beta] += value * sumWeight;
+                            }
                         }
                     }
                 }
             }
         }
     }
-    payload.nac._realSpace = { vectors: vectors, terms: terms, rowSums: rowSums };
+    payload.nac._realSpace = {
+        vectors: vectors,
+        count: termI.length,
+        termI: Int32Array.from(termI),
+        termJ: Int32Array.from(termJ),
+        termR: Int32Array.from(termR),
+        blocks: Float64Array.from(blocks),
+        rowSums: rowSums,
+    };
     return payload.nac._realSpace;
 }
 
@@ -434,7 +459,7 @@ export function getGonzeRealSpaceRemainder(payload, qpoint) {
     Ewald sum cancels there). Same units and block layout as the reciprocal part.
     */
     let qCart = getQCart(qpoint, payload.primitive_lattice);
-    let { vectors, terms, rowSums } = getRealSpaceTerms(payload);
+    let { vectors, count, termI, termJ, termR, blocks, rowSums } = getRealSpaceTerms(payload);
     let positions = payload.nac.positions_car;
     let natoms = positions.length;
     let cosR = new Float64Array(vectors.length);
@@ -447,8 +472,11 @@ export function getGonzeRealSpaceRemainder(payload, qpoint) {
     let cosAtom = positions.map((r) => Math.cos(2 * Math.PI * dot3(qCart, r)));
     let sinAtom = positions.map((r) => Math.sin(2 * Math.PI * dot3(qCart, r)));
     let out = createComplexBlockTensor(natoms);
-    for (let t = 0; t < terms.length; t++) {
-        let { i, j, r, block } = terms[t];
+    for (let t = 0; t < count; t++) {
+        let i = termI[t];
+        let j = termJ[t];
+        let r = termR[t];
+        let o = 9 * t;
         // exp(2 pi i q.(R + r_j - r_i)) = e(R) e(r_j) / e(r_i)
         let cosA = cosAtom[j] * cosAtom[i] + sinAtom[j] * sinAtom[i];
         let sinA = sinAtom[j] * cosAtom[i] - cosAtom[j] * sinAtom[i];
@@ -457,7 +485,7 @@ export function getGonzeRealSpaceRemainder(payload, qpoint) {
         let target = out[i][j];
         for (let alpha = 0; alpha < 3; alpha++) {
             for (let beta = 0; beta < 3; beta++) {
-                let value = block[alpha * 3 + beta];
+                let value = blocks[o + alpha * 3 + beta];
                 target[alpha][beta][0] -= value * cos;
                 target[alpha][beta][1] -= value * sin;
             }
@@ -646,7 +674,7 @@ export function addReciprocalDipoleDipole(payload, qpoint, qDirection, matrix, f
 export function addGonzeRealSpaceRemainder(payload, qpoint, matrix, factor) {
     // factor x getGonzeRealSpaceRemainder(payload, qpoint), added to matrix
     let qCart = getQCart(qpoint, payload.primitive_lattice);
-    let { vectors, terms, rowSums } = getRealSpaceTerms(payload);
+    let { vectors, count, termI, termJ, termR, blocks, rowSums } = getRealSpaceTerms(payload);
     let positions = payload.nac.positions_car;
     let natoms = positions.length;
     let cosR = new Float64Array(vectors.length);
@@ -658,8 +686,11 @@ export function addGonzeRealSpaceRemainder(payload, qpoint, matrix, factor) {
     }
     let cosAtom = positions.map((r) => Math.cos(2 * Math.PI * dot3(qCart, r)));
     let sinAtom = positions.map((r) => Math.sin(2 * Math.PI * dot3(qCart, r)));
-    for (let t = 0; t < terms.length; t++) {
-        let { i, j, r, block } = terms[t];
+    for (let t = 0; t < count; t++) {
+        let i = termI[t];
+        let j = termJ[t];
+        let r = termR[t];
+        let o = 9 * t;
         let cosA = cosAtom[j] * cosAtom[i] + sinAtom[j] * sinAtom[i];
         let sinA = sinAtom[j] * cosAtom[i] - cosAtom[j] * sinAtom[i];
         let cos = (cosR[r] * cosA - sinR[r] * sinA) * factor;
@@ -668,7 +699,7 @@ export function addGonzeRealSpaceRemainder(payload, qpoint, matrix, factor) {
             let rowRe = matrix.real[3 * i + alpha];
             let rowIm = matrix.imag[3 * i + alpha];
             for (let beta = 0; beta < 3; beta++) {
-                let value = block[alpha * 3 + beta];
+                let value = blocks[o + alpha * 3 + beta];
                 rowRe[3 * j + beta] -= value * cos;
                 rowIm[3 * j + beta] -= value * sin;
             }
