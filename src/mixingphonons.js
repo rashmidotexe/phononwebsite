@@ -106,7 +106,7 @@
  */
 
 import { buildDynamicalMatrixBlocks } from './dynamicalmatrix.js';
-import { getGonzeReciprocalCorrection, addGonzeRealSpaceRemainder, addGonzeDipoleDipole } from './gonze.js';
+import { addReciprocalDipoleDipole, addGonzeRealSpaceRemainder, addGonzeDipoleDipole } from './gonze.js';
 import { solveComplexHermitianWithEigenWasm } from './eigenwasm.js';
 import * as atomic_data from './atomic_data.js';
 import * as utils from './utils.js';
@@ -2961,8 +2961,7 @@ function buildMaterialsProjectEndpoint(raw, dielectric) {
                 let q = qpoints[qIndex];
                 let matrix = scaleMatrix(getMatrix(qIndex), 1);
                 // at Gamma the file holds the limit taken along this segment
-                let dd = getGonzeReciprocalCorrection(ownPayload, q, isGamma(q) ? direction : null);
-                addBlockTensor(matrix, dd, -PHONOPY_THZ * PHONOPY_THZ);
+                addReciprocalDipoleDipole(ownPayload, q, isGamma(q) ? direction : null, matrix, -PHONOPY_THZ * PHONOPY_THZ);
                 shortRange[qIndex] = matrix;
             }
             return shortRange[qIndex];
@@ -3300,7 +3299,7 @@ function foldIntoSupercell(primitive, family, superLattice, superPositionsRed, s
 
     let toCartesian = (q) => [0, 1, 2].map((d) => q[0] * superReciprocal[0][d] + q[1] * superReciprocal[1][d] + q[2] * superReciprocal[2][d]);
     let toPrimitive = (k) => primitiveLattice.map((p) => mat.vec_dot(k, p));
-    let sampleAtQ = function(q, direction) {
+    let evaluateAtQ = function(q, direction) {
         let qCart = toCartesian(q);
         let directionPrimitive = direction ? toPrimitive(toCartesian(direction)) : null;
         let out = zeroMatrix(size);
@@ -3329,6 +3328,24 @@ function foldIntoSupercell(primitive, family, superLattice, superPositionsRed, s
         }
         return out;
     };
+    // the pair is sampled with D(q) and then its short-range part at the same q
+    // (sampleMixingPair): the short-range part starts from a copy of the last D
+    // instead of folding every primitive D(q + g) again
+    let lastSample = null;
+    let sameVector = (p, q) => (p === q) || (!!p && !!q && p[0] === q[0] && p[1] === q[1] && p[2] === q[2]);
+    let sampleAtQ = function(q, direction) {
+        let out = evaluateAtQ(q, direction);
+        lastSample = { q: q.slice(), direction: direction ? direction.slice() : null, matrix: scaleMatrix(out, 1) };
+        return out;
+    };
+    let takeSample = function(q, direction) {
+        let last = lastSample;
+        lastSample = null;
+        if (last && sameVector(last.q, q) && sameVector(last.direction, direction || null)) {
+            return last.matrix;
+        }
+        return evaluateAtQ(q, direction);
+    };
 
     let siteTypes = sublattice.map((s) => primitive.siteTypes[s]);
     let siteMasses = sublattice.map((s) => primitive.siteMasses[s]);
@@ -3347,9 +3364,8 @@ function foldIntoSupercell(primitive, family, superLattice, superPositionsRed, s
             superLattice, siteMasses, positionsCar, nac.tolerance);
         let factorSq = primitive.frequencyFactor * primitive.frequencyFactor;
         sampleShortRangeAtQ = function(q, direction) {
-            let matrix = sampleAtQ(q, direction);
-            let dd = getGonzeReciprocalCorrection(ownPayload, q, isGamma(q) ? direction : null);
-            addBlockTensor(matrix, dd, -factorSq);
+            let matrix = takeSample(q, direction);
+            addReciprocalDipoleDipole(ownPayload, q, isGamma(q) ? direction : null, matrix, -factorSq);
             return matrix;
         };
     }
@@ -5205,22 +5221,6 @@ function getHighSymmetryPoints(lineBreaks, labels) {
         points.push([end - 1, labels[s][1]]);
     }
     return points;
-}
-
-function addBlockTensor(matrix, blocks, factor) {
-    /*
-    add a [i][j][alpha][beta][re,im] block tensor, scaled by factor, to a matrix
-    */
-    for (let i = 0; i < blocks.length; i++) {
-        for (let j = 0; j < blocks[i].length; j++) {
-            for (let alpha = 0; alpha < 3; alpha++) {
-                for (let beta = 0; beta < 3; beta++) {
-                    matrix.real[i * 3 + alpha][j * 3 + beta] += factor * blocks[i][j][alpha][beta][0];
-                    matrix.imag[i * 3 + alpha][j * 3 + beta] += factor * blocks[i][j][alpha][beta][1];
-                }
-            }
-        }
-    }
 }
 
 function getGonzeGList(lattice, reciprocal, gCutoff) {

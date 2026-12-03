@@ -532,11 +532,14 @@ function getReciprocalCache(payload) {
     return nac._reciprocal;
 }
 
-function addReciprocalDipoleDipole(payload, qpoint, qDirection, matrix, factor) {
+export function addReciprocalDipoleDipole(payload, qpoint, qDirection, matrix, factor) {
     // factor x getGonzeReciprocalCorrection(payload, qpoint, qDirection), added to matrix
     let nac = payload.nac;
     let natoms = payload.masses.length;
     let qCart = getQCart(qpoint, payload.primitive_lattice);
+    if (!qCart) {
+        return;
+    }
     let qDirectionCart = qDirection ? getQCart(qDirection, payload.primitive_lattice) : null;
     let dielectric = nac.dielectric;
     let born = nac.born;

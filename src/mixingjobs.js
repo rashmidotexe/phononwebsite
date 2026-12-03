@@ -80,6 +80,13 @@ export async function preparePair(raws, entries, dielectrics, options = {}, onPr
     let reference = await computeReferenceEigenvalues(referencePair, {
         progress: (done, total) => onProgress && onProgress(done, total),
     });
+    if (sampled.recomputeNac) {
+        // a mixture then starts from the short-range parts (and rebuilds the
+        // dipole-dipole term): the full D(q) of both materials, as large again, were
+        // only needed for the reference bands
+        sampled.matrices1 = null;
+        sampled.matrices2 = null;
+    }
     return { sampled: sampled, summary: summarizePair(sampled), reference: reference };
 }
 

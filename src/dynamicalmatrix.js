@@ -1,4 +1,4 @@
-import { getGonzeReciprocalCorrection } from './gonze.js';
+import { addReciprocalDipoleDipole } from './gonze.js';
 import { solveComplexHermitianWithEigenWasm } from './eigenwasm.js';
 
 function dotShortestVectorWithQ(shortestVector, qpoint) {
@@ -222,13 +222,8 @@ export function buildDynamicalMatrixBlocks(payload, qpoint, qDirection = null) {
     let s2ppMap = payload.s2pp_map;
     let natoms = masses.length;
     let primitiveToSupercellRatio = payload.supercell_natoms / payload.primitive_natoms;
-    let nacCorrection = null;
-
-    if (payload.nac) {
-        if (payload.nac.method !== 'gonze') {
-            throw new Error(`Unsupported NAC method: ${payload.nac.method}`);
-        }
-        nacCorrection = getGonzeReciprocalCorrection(payload, qpoint, qDirection);
+    if (payload.nac && payload.nac.method !== 'gonze') {
+        throw new Error(`Unsupported NAC method: ${payload.nac.method}`);
     }
 
     let matrixReal = [];
@@ -243,15 +238,6 @@ export function buildDynamicalMatrixBlocks(payload, qpoint, qDirection = null) {
             let sqrtMass = Math.sqrt(masses[i] * masses[j]);
             let blockReal = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
             let blockImag = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
-
-            if (nacCorrection) {
-                for (let axisRow = 0; axisRow < 3; axisRow++) {
-                    for (let axisCol = 0; axisCol < 3; axisCol++) {
-                        blockReal[axisRow][axisCol] += nacCorrection[i][j][axisRow][axisCol][0];
-                        blockImag[axisRow][axisCol] += nacCorrection[i][j][axisRow][axisCol][1];
-                    }
-                }
-            }
 
             for (let superIndex = 0; superIndex < s2ppMap.length; superIndex++) {
                 if (s2ppMap[superIndex] !== j) {
@@ -289,6 +275,12 @@ export function buildDynamicalMatrixBlocks(payload, qpoint, qDirection = null) {
                 }
             }
         }
+    }
+
+    if (payload.nac) {
+        // the dipole-dipole term (hermitian: its blocks i <= j and their conjugates),
+        // added in place
+        addReciprocalDipoleDipole(payload, qpoint, qDirection, { real: matrixReal, imag: matrixImag }, 1);
     }
 
     for (let i = 0; i < natoms * 3; i++) {
