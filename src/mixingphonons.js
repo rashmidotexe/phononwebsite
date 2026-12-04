@@ -2758,6 +2758,18 @@ function makeSegment(qpoints, segment, sampleAt) {
     };
 }
 
+function symmetricTensor(eps) {
+    /*
+    the symmetric part of a dielectric tensor. Some files store one that is not
+    quite symmetric (rounding, up to a few 1e-6). The material's own D(q) does not
+    notice (only the hermitian part is kept), but on a common cell with another
+    material the dipole-dipole term built from it would not be hermitian, and the
+    acoustic correction, which needs a hermitian D(Gamma), would leave the acoustic
+    modes off zero
+    */
+    return [0, 1, 2].map((a) => [0, 1, 2].map((b) => (eps[a][b] + eps[b][a]) / 2));
+}
+
 function buildPhononDBEndpoint(raw, entry, coupling = null) {
     let payload = raw.dynamical_matrix;
     if (!payload.primitive_lattice) {
@@ -2766,6 +2778,9 @@ function buildPhononDBEndpoint(raw, entry, coupling = null) {
     if (coupling && coupling.factor !== 1) {
         // the force constants of one neighbour shell scaled (dynamicalmatrix.js)
         payload = Object.assign({}, payload, { shell_scaling: { shell: coupling.shell, factor: coupling.factor } });
+    }
+    if (payload.nac && payload.nac.dielectric) {
+        payload = Object.assign({}, payload, { nac: Object.assign({}, payload.nac, { dielectric: symmetricTensor(payload.nac.dielectric) }) });
     }
     let factor = Number(payload.frequency_conversion_factor) || 1.0;
     let factorSq = factor * factor;
@@ -2938,6 +2953,7 @@ function buildMaterialsProjectEndpoint(raw, dielectric) {
         dielectric = null;
     }
     if (dielectric) {
+        dielectric = Object.assign({}, dielectric, { dielectric: symmetricTensor(dielectric.dielectric) });
         let born = atomTypes.map((type, i) => {
             let index = sameSites ? i : dielectric.labels.indexOf(type);
             if (index < 0) {

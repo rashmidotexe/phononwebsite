@@ -818,6 +818,31 @@ describe('mixing on a common cell: sites that nearly coincide', () => {
     });
 });
 
+describe('mixing on a common cell: a dielectric tensor that is not quite symmetric', () => {
+    it('keeps the acoustic modes at zero with the symmetric part of the tensor', async () => {
+        // the Ag3YCl6 file stores eps_xy = -1.25e-6, eps_yx = +1.25e-6: on a common cell
+        // with rutile TiO2 the dipole-dipole term was not hermitian, and the acoustic
+        // modes stayed about 0.05 cm-1 off zero
+        let ag3ycl6 = endpoint('phonondb-Ag3YCl6-mp-35906.json.gz', 'Ag3YCl6');
+        let eps = ag3ycl6.nac.siteDielectric;
+        for (let a = 0; a < 3; a++) {
+            for (let b = 0; b < 3; b++) {
+                assert.ok(Math.abs(eps[a][b] - eps[b][a]) < 1e-12);
+            }
+        }
+        let tio2 = endpoint('phonondb-TiO2-mp-2657.json.gz', 'TiO2');
+        let sampled = sampleMixingPair(tio2, ag3ycl6);
+        assert.ok(sampled.union && sampled.recomputeNac);
+        let mixed = await computeMixedPhonon(sampled, 0.5, 0.5, { vectors: false, weights: false });
+        let gammas = sampled.qpoints.map((q, k) => (q.every((v) => Math.abs(v) < 1e-9) ? k : -1)).filter((k) => k >= 0);
+        assert.ok(gammas.length > 0);
+        for (let k of gammas) {
+            let near = mixed.eigenvalues[k].map(Math.abs).sort((p, q) => p - q);
+            assert.ok(near[2] < 5e-3, String(near[2]));
+        }
+    });
+});
+
 describe('Materials Project paths related by time reversal', () => {
     it('mixes two files whose paths run in opposite halves (q -> -q)', async () => {
         // a Materials Project file and its own image under q -> -q (D(-q) = D(q)^*): before,
