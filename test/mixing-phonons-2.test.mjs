@@ -887,6 +887,52 @@ describe('mixing on a common cell: a dielectric tensor that is not quite symmetr
             assert.ok(near[2] < 5e-3, String(near[2]));
         }
     });
+
+    it('gives the same mixture when only material 1 keeps its full D(q)', async () => {
+        // the page samples with firstOnly: the full D(q) of material 2 is not kept
+        // (a mixture starts from the short-range parts), the bands do not change
+        let pair = () => [endpoint('phonondb-TiO2-mp-2657.json.gz', 'TiO2'),
+            endpoint('phonondb-Ag3YCl6-mp-35906.json.gz', 'Ag3YCl6')];
+        let full = sampleMixingPair(...pair());
+        let light = sampleMixingPair(...pair(), { firstOnly: true });
+        assert.equal(light.matrices2.length, 0);
+        assert.equal(light.matrices1.length, full.matrices1.length);
+        assert.equal(maxAbsDiff(light.shortRange2[1].real, full.shortRange2[1].real), 0);
+        let options = { vectors: false, weights: false };
+        let a = await computeMixedPhonon(full, 0.3, 0.3, options);
+        let b = await computeMixedPhonon(light, 0.3, 0.3, options);
+        assert.deepEqual(b.eigenvalues, a.eigenvalues);
+    });
+});
+
+describe('mixing on a common cell: a strongly skewed supercell', () => {
+    it('folds rutile into a common cell that needs large reciprocal indices', async () => {
+        // Li2SnO3 (C2/c) with rutile TiO2: 216 sites, TiO2 repeated 18 times in a
+        // cell with rows such as (1, 15, 0) and (0, 18, 0) of its own. The search
+        // for folding vectors over indices up to 8 found 17 of the 18 classes
+        let li2sno3 = buildMixingEndpoint(loadFixture('phonondb-Li2SnO3-mp-3540.json.gz'),
+            { name: 'Li2SnO3', family: 'rocksalt-A2BX3-C2c24' });
+        let tio2 = buildMixingEndpoint(loadFixture('phonondb-TiO2-mp-2657.json.gz'), { name: 'TiO2', family: 'rutile' });
+        let sampled = sampleMixingPair(li2sno3, tio2, { firstOnly: true });
+        assert.equal(sampled.union.map1.length, 216);
+        let options = { vectors: false, weights: false };
+        // x = 0: Li2SnO3 alone, as its own bands
+        let reference = await computeReferenceEigenvalues(sampled);
+        let start = await computeMixedPhonon(sampled, 0, 0, options);
+        let worst = 0;
+        reference.forEach((row, k) => row.forEach((v, n) => {
+            worst = Math.max(worst, Math.abs(v - start.eigenvalues[k][n]));
+        }));
+        assert.ok(worst < 1e-6, String(worst));
+        // the mixture: acoustic modes at zero at Gamma
+        let mixed = await computeMixedPhonon(sampled, 0.5, 0.5, options);
+        let gammas = sampled.qpoints.map((q, k) => (q.every((v) => Math.abs(v) < 1e-9) ? k : -1)).filter((k) => k >= 0);
+        assert.ok(gammas.length > 0);
+        for (let k of gammas) {
+            let near = mixed.eigenvalues[k].map(Math.abs).sort((p, q) => p - q);
+            assert.ok(near[2] < 0.05, String(near[2]));
+        }
+    });
 });
 
 describe('Materials Project paths related by time reversal', () => {

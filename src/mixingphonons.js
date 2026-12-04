@@ -3257,6 +3257,49 @@ function toCanonical(endpoint, matrix) {
     return out;
 }
 
+function foldingClasses(superLattice, primitiveLattice, superReciprocal) {
+    /*
+    the folding vectors of foldIntoSupercell, one per class: with the supercell
+    S = R P (rows, R integer), g = m B (B the supercell reciprocal rows) is a
+    primitive reciprocal vector exactly when m is in the row lattice of R^T, so the
+    classes are the integer m modulo R^T (|det R| of them, g = 0 first). Each is
+    moved to its shortest representative: into the primitive cell around 0, then
+    down by primitive reciprocal vectors while that shortens it.
+    */
+    let R = mat.matrix_multiply(superLattice, mat.matrix_inverse(primitiveLattice)).map((row) => row.map(Math.round));
+    let RT = mat.matrix_transpose(R);
+    // rows: the primitive reciprocal vectors (dual to the primitive lattice)
+    let primitiveReciprocal = mat.matrix_multiply(RT, superReciprocal);
+    let length = (g) => g[0] * g[0] + g[1] * g[1] + g[2] * g[2];
+    let minus = (g, n) => g.map((v, d) => v - n[0] * primitiveReciprocal[0][d] - n[1] * primitiveReciprocal[1][d] - n[2] * primitiveReciprocal[2][d]);
+    let steps = [];
+    for (let a = -1; a <= 1; a++) {
+        for (let b = -1; b <= 1; b++) {
+            for (let c = -1; c <= 1; c++) {
+                if (a || b || c) {
+                    steps.push([a, b, c]);
+                }
+            }
+        }
+    }
+    return cellTranslations(RT).map((m) => {
+        let g = rowTimesMatrix(m, superReciprocal);
+        g = minus(g, primitiveLattice.map((p) => Math.round(mat.vec_dot(g, p))));
+        let improved = true;
+        while (improved) {
+            improved = false;
+            for (let n of steps) {
+                let trial = minus(g, n);
+                if (length(trial) < length(g) * (1 - 1e-12)) {
+                    g = trial;
+                    improved = true;
+                }
+            }
+        }
+        return g;
+    });
+}
+
 function foldIntoSupercell(primitive, family, superLattice, superPositionsRed, sublattice, structure) {
     /*
     D of a supercell of `primitive` by band folding, so that a binary can be
@@ -3308,6 +3351,12 @@ function foldIntoSupercell(primitive, family, superLattice, superPositionsRed, s
         if (folding.length >= count) {
             break;
         }
+    }
+    if (folding.length < count) {
+        // a strongly skewed supercell (a large common cell of two orderings) needs
+        // larger indices than the search reaches: the classes from the integer
+        // relation of the two lattices instead
+        folding = foldingClasses(superLattice, primitiveLattice, superReciprocal);
     }
     if (folding.length !== count) {
         throw new Error('Expected ' + count + ' folding vectors, found ' + folding.length);
@@ -3548,7 +3597,7 @@ const LATTICE_WORLDS = {
 // the doubled CsCl cell of the fcc world: rows of rocksaltLattice(2 b) in the basis b I
 const CSCL_TO_FCC = [[0, 1, 1], [1, 0, 1], [1, 1, 0]];
 // mixtures of more sites are not offered (a slider step would take too long)
-const MAX_UNION_SITES = 192;
+const MAX_UNION_SITES = 256;
 // above this many sites the band path is sampled more coarsely: a slider step costs
 // about (q-points) x (sites)^3 and keeps (q-points) x (sites)^2 numbers, so the
 // points per segment go as (THIN_SITES / sites)^1.5, at least 3
@@ -5023,12 +5072,14 @@ export function getParentFamily(family) {
     return template && template.parent !== family ? template.parent : null;
 }
 
-export function sampleMixingPair(endpoint1, endpoint2) {
+export function sampleMixingPair(endpoint1, endpoint2, options = {}) {
     /*
     canonical D_1 and D_2 at every q-point of the common path; independent of x.
     When both end-members carry Born charges and dielectric tensors (PhononDB),
     their short-range parts are kept too, so the dipole-dipole term can be
-    recomputed for the mixed crystal instead of being interpolated.
+    recomputed for the mixed crystal instead of being interpolated. A mixture then
+    starts from the short-range parts alone: with options.firstOnly the full D_2 is
+    not kept (matrices2 empty) and D_1 only for the reference bands of material 1.
     */
     let union = null;
     if (endpoint1.family !== endpoint2.family) {
@@ -5074,6 +5125,9 @@ export function sampleMixingPair(endpoint1, endpoint2) {
     let matrices2 = [];
     let lineBreaks = [];
     let labels = [];
+    let keep2 = !(options.firstOnly && recomputeNac);
+    let realSpace1 = recomputeNac ? realSpaceDipoleRemover(endpoint1) : null;
+    let realSpace2 = recomputeNac ? realSpaceDipoleRemover(endpoint2) : null;
 
     for (let s = 0; s < path.length; s++) {
         let segment = path[s];
@@ -5083,10 +5137,16 @@ export function sampleMixingPair(endpoint1, endpoint2) {
             let q = lerpQ(segment.qA, segment.qB, t);
             qpoints.push(q);
             matrices1.push(toCanonical(endpoint1, segment.sample1(t)));
-            matrices2.push(toCanonical(endpoint2, segment.sample2(t)));
+            // sampled even when not kept: a folded cell's short-range part starts
+            // from the D(q) it sampled last
+            let full2 = toCanonical(endpoint2, segment.sample2(t));
+            if (keep2) {
+                matrices2.push(full2);
+            }
+            full2 = null;
             if (recomputeNac) {
-                shortRange1.push(toCanonical(endpoint1, segment.sampleShortRange1(t)));
-                shortRange2.push(toCanonical(endpoint2, segment.sampleShortRange2(t)));
+                shortRange1.push(realSpace1(toCanonical(endpoint1, segment.sampleShortRange1(t)), q));
+                shortRange2.push(realSpace2(toCanonical(endpoint2, segment.sampleShortRange2(t)), q));
                 qDirections.push(isGamma(q) ? [
                     segment.qB[0] - segment.qA[0],
                     segment.qB[1] - segment.qA[1],
@@ -5096,11 +5156,6 @@ export function sampleMixingPair(endpoint1, endpoint2) {
         }
         lineBreaks.push([start, qpoints.length]);
         labels.push([segment.labelA, segment.labelB]);
-    }
-
-    if (recomputeNac) {
-        shortRange1 = subtractRealSpaceDipole(endpoint1, shortRange1, qpoints);
-        shortRange2 = subtractRealSpaceDipole(endpoint2, shortRange2, qpoints);
     }
 
     return {
@@ -5584,14 +5639,15 @@ function endpointLattice(endpoint) {
     return endpoint.lattice;
 }
 
-function subtractRealSpaceDipole(endpoint, matrices, qpoints) {
+function realSpaceDipoleRemover(endpoint) {
     /*
     The short-range parts so far are D minus phonopy's reciprocal-space dipole sum,
     whose Ewald parameter depends on the cell: the rest of the dipole interaction
     (the real-space part of the Ewald sum) is still in them. Take it out too, in the
     end-member's canonical cell, so that what is mixed linearly is D minus the full,
     lambda-independent dipole-dipole term (getGonzeDipoleDipole), which the mixture
-    rebuilds from the mixed Born charges and dielectric tensor.
+    rebuilds from the mixed Born charges and dielectric tensor. Returns
+    (matrix, q) -> a copy without it, one q-point at a time.
     */
     let lattice = endpointLattice(endpoint);
     let positions = endpointPositions(endpoint);
@@ -5599,11 +5655,11 @@ function subtractRealSpaceDipole(endpoint, matrices, qpoints) {
         lattice, endpoint.siteMasses, utils.red_car_list(positions, lattice), endpoint.nac.tolerance,
         endpoint.nac.lambda || null);
     let factorSq = endpoint.frequencyFactor * endpoint.frequencyFactor;
-    return matrices.map((matrix, k) => {
+    return (matrix, q) => {
         let out = { real: matrix.real.map((row) => row.slice()), imag: matrix.imag.map((row) => row.slice()) };
-        addGonzeRealSpaceRemainder(payload, qpoints[k], out, -factorSq);
+        addGonzeRealSpaceRemainder(payload, q, out, -factorSq);
         return out;
-    });
+    };
 }
 
 function endpointPositions(endpoint) {
@@ -5620,6 +5676,16 @@ function endpointPositions(endpoint) {
     return FCC_LAYOUTS[endpoint.family]
         ? FCC_LAYOUTS[endpoint.family].sites.map((site) => site.red.slice())
         : [[0, 0, 0], [0.25, 0.25, 0.25]];
+}
+
+function gaugePhases(q, from, to) {
+    // cos and sin of the shifts of changeGauge (null when there are none): the gauge
+    // change multiplies D_ij by exp(i (shift_j - shift_i))
+    let shift = from.map((p, i) => 2 * Math.PI * (q[0] * (to[i][0] - p[0]) + q[1] * (to[i][1] - p[1]) + q[2] * (to[i][2] - p[2])));
+    if (shift.every((v) => Math.abs(v) < 1e-12)) {
+        return null;
+    }
+    return { cos: shift.map(Math.cos), sin: shift.map(Math.sin) };
 }
 
 function changeGauge(matrix, q, from, to) {
@@ -6002,24 +6068,40 @@ async function computeUnionMixedPhonon(sampled, x, massFraction, options = {}) {
 
     let build = (k) => {
         let q = sampled.qpoints[k];
-        let d1 = changeGauge(recompute ? sampled.shortRange1[k] : sampled.matrices1[k], q, from1, to1);
-        let d2 = changeGauge(recompute ? sampled.shortRange2[k] : sampled.matrices2[k], q, from2, to2);
+        // the gauge change (changeGauge) applied while the blocks are added, without
+        // a copy of either matrix
+        let parts = [
+            [map1, endpoint1, recompute ? sampled.shortRange1[k] : sampled.matrices1[k], 1 - x, gaugePhases(q, from1, to1)],
+            [map2, endpoint2, recompute ? sampled.shortRange2[k] : sampled.matrices2[k], x, gaugePhases(q, from2, to2)],
+        ];
         let out = zeroMatrix(3 * natoms);
-        let parts = [[map1, endpoint1, d1, 1 - x], [map2, endpoint2, d2, x]];
         for (let a = 0; a < natoms; a++) {
             for (let b = 0; b < natoms; b++) {
                 let norm = 1 / Math.sqrt(masses[active[a]] * masses[active[b]]);
-                for (let [map, endpoint, d, weight] of parts) {
+                for (let [map, endpoint, d, weight, phases] of parts) {
                     let i = map[active[a]];
                     let j = map[active[b]];
                     if (i < 0 || j < 0 || weight === 0) {
                         continue;
                     }
                     let w = weight * Math.sqrt(endpoint.siteMasses[i] * endpoint.siteMasses[j]) * norm;
+                    // w exp(i (shift_j - shift_i))
+                    let c = w;
+                    let s = 0;
+                    if (phases) {
+                        c = w * (phases.cos[j] * phases.cos[i] + phases.sin[j] * phases.sin[i]);
+                        s = w * (phases.sin[j] * phases.cos[i] - phases.cos[j] * phases.sin[i]);
+                    }
                     for (let alpha = 0; alpha < 3; alpha++) {
+                        let rowRe = d.real[3 * i + alpha];
+                        let rowIm = d.imag[3 * i + alpha];
+                        let outRe = out.real[3 * a + alpha];
+                        let outIm = out.imag[3 * a + alpha];
                         for (let beta = 0; beta < 3; beta++) {
-                            out.real[3 * a + alpha][3 * b + beta] += w * d.real[3 * i + alpha][3 * j + beta];
-                            out.imag[3 * a + alpha][3 * b + beta] += w * d.imag[3 * i + alpha][3 * j + beta];
+                            let re = rowRe[3 * j + beta];
+                            let im = rowIm[3 * j + beta];
+                            outRe[3 * b + beta] += re * c - im * s;
+                            outIm[3 * b + beta] += re * s + im * c;
                         }
                     }
                 }

@@ -58,7 +58,9 @@ export function summarizePair(sampled) {
 export function samplePair(raws, entries, dielectrics, coupling = null) {
     let endpoint1 = buildMixingEndpoint(raws[0], entries[0], dielectrics[0], coupling);
     let endpoint2 = buildMixingEndpoint(raws[1], entries[1], dielectrics[1], coupling);
-    let sampled = sampleMixingPair(endpoint1, endpoint2);
+    // only the short-range parts are mixed: of the full D(q), material 1's alone
+    // for its reference bands (preparePair drops it after them)
+    let sampled = sampleMixingPair(endpoint1, endpoint2, { firstOnly: true });
     if (!sampled.qpoints.length) {
         throw new Error('The two materials have no high-symmetry segment in common.');
     }

@@ -366,6 +366,12 @@ describe('close-packed structures on one grid (wurtzite, zinc blende, rocksalt, 
         assert.equal(getWorldMixing('zincblende', 'zmo').world, 'hex');
         assert.equal(getWorldMixing('chalcopyrite', 'zmo'), null);
         assert.equal(getWorldMixing('wurtzite', 'zmo').world, 'hex');
+        // ordered wurtzite AgInS2 with RbBiF4 (ordered fluorite): 208 sites, within
+        // the limit of 256; with NaNbO3 (Pbcm perovskite) 280, beyond it
+        let plan = getWorldMixing('wurtzite-ABX2', 'fluorite-ABX4-Fd3m');
+        assert.equal(plan.world, 'hex');
+        assert.equal(plan.options[0].det, 576);
+        assert.equal(getWorldMixing('wurtzite-ABX2', 'perovskite-Pbcm'), null);
     });
 });
 
