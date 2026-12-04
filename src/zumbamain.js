@@ -47,6 +47,7 @@ import { PhononJson } from './phononjson.js';
 import { VibCrystal, PhononHighcharts, PhononWebpage } from './phononwebsite.js';
 import { ResonanceView } from './zumbaresonance.js';
 import { installResonanceTab } from './zumbaresonancetab.js';
+import { installDispersionSymmetry } from './zumbadispersionsymmetry.js';
 
 function makeFilename(pol, ei, es) {
     return `zumbadb/ZMO_pol_${pol}_ei_${ei}_es_${es}.json`;
@@ -190,6 +191,8 @@ p.setTitle(                $('#name')             );
 v.setCameraDirectionButton($('#camerax'), 'x');
 v.setCameraDirectionButton($('#cameray'), 'y');
 v.setCameraDirectionButton($('#cameraz'), 'z');
+v.setCameraDirectionButton($('#cameraq'), 'q');
+v.setCameraDirectionButton($('#cameraqperp'), 'q-perp');
 v.setDisplayCombo(        $('#displaystyle')            );
 v.setCellCheckbox(        $('#drawcell')                );
 v.setShadingCheckbox(     $('#drawshading')             );
@@ -530,6 +533,28 @@ const resonanceView = new ResonanceView({
 
 installResonanceTab(p, resonanceView);
 
+// Symmetry analysis of the dispersion (little groups, irreps, character
+// tables, angular momentum, symmetry operations in 3D), shown under the
+// chart in the Dispersion view. At the geometry's own Gamma point the q
+// arrow follows the propagation direction of the Porto geometry.
+const dispersionSymmetry = installDispersionSymmetry({
+    page: p, chart: d, viewer: v,
+    panel: document.getElementById('symmetry-panel'),
+    gammaDirection: () => _g1pol,
+});
+{
+    const setPlotViewWithResonance = p.setPlotView.bind(p);
+    p.setPlotView = function (view) {
+        setPlotViewWithResonance(view);
+        const on = p.activePlotView === 'dispersion';
+        const area = document.getElementById('plot-chart-area');
+        const changed = !!area && area.classList.contains('symmetry-active') !== on;
+        if (area) area.classList.toggle('symmetry-active', on);
+        dispersionSymmetry.setVisible(on);
+        if (changed && d.chart) requestAnimationFrame(() => d.chart && d.chart.reflow());
+    };
+}
+
 function setPageTitle() {
     const el = document.getElementById('name');
     if (el) el.innerHTML = 'Zn<sub>2</sub>Mo<sub>3</sub>O<sub>8</sub>';
@@ -556,6 +581,7 @@ function loadGeometry1(pol, ei, es, onLoaded = null) {
         .then(([data, disp]) => {
             if (token !== g1LoadToken) return;  // a newer geometry was picked meanwhile
             g1Symmetries = data.mode_symmetry || [];
+            dispersionSymmetry.setDispersion(disp);
             p.loadURL({ data: withDispersion(data, disp), name: label },
                       onLoaded && (() => { p.loadCallback(); onLoaded(); }));
             rebuildRamanTable();

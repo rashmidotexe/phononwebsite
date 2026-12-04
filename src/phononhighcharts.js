@@ -16,6 +16,10 @@ export class PhononHighcharts {
         this.selectedPoint = null;
         this.selectedBandIndex = null;
         this.selectedX = null;
+        // optional (options, phonon) => options: a page can return a modified
+        // copy of the chart options (extra axes, series, tooltip) without
+        // changing the defaults kept here
+        this.chartOptionsHook = null;
 
         let phonon = this.phonon;
 
@@ -547,7 +551,10 @@ export class PhononHighcharts {
         this.selectedBandIndex = null;
         this.selectedK = null;
         this.selectedX = null;
-        this.chart = globalThis.Highcharts.chart(this.container[0], this.HighchartsOptions);
+        let chartOptions = this.chartOptionsHook
+            ? this.chartOptionsHook(this.HighchartsOptions, phonon)
+            : this.HighchartsOptions;
+        this.chart = globalThis.Highcharts.chart(this.container[0], chartOptions);
         this.refreshLegendAndWeights();
     }
 

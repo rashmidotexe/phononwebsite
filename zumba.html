@@ -17,6 +17,7 @@
     <link rel="icon" type="image/x-icon" href="favicon.ico">
     <link rel="stylesheet" type="text/css" href="css/style.css">
     <link rel="stylesheet" type="text/css" href="css/zumbaresonance.css">
+    <link rel="stylesheet" type="text/css" href="css/zumbasymmetry.css">
 
     <style>
         .flex-container {
@@ -300,6 +301,8 @@
                                 <button id="camerax" type="button">x</button>
                                 <button id="cameray" type="button">y</button>
                                 <button id="cameraz" type="button">z</button>
+                                <button id="cameraq" type="button" title="View along the phonon wavevector q">q</button>
+                                <button id="cameraqperp" type="button" title="View across q, with q pointing right">q&perp;</button>
                             </div>
                             <div style="display: table-cell; padding-right: 5px;">
                                 <h3>Cell:</h3>
@@ -427,6 +430,7 @@
                 </div>
                 <div id="plot-chart-area">
                     <div id="highcharts"></div>
+                    <div id="symmetry-panel" style="display:none"></div>
                     <div id="raman-spectrum">
                         <div id="raman-spectrum-chart"></div>
                         <div id="raman-table-container"></div>

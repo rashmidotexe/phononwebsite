@@ -40,7 +40,8 @@ def _write_inputs(tmp_path):
             lines.append(" ( " + "  ".join(f"{x:9.6f}" for x in v) + " )")
     (tmp_path / "matdyn.modes").write_text("\n".join(lines) + "\n")
     (tmp_path / "matdyn.in").write_text(MATDYN_IN)
-    base = {"name": "t", "natoms": NAT, "lattice": LATTICE, "atom_types": ["Zn"]}
+    base = {"name": "t", "natoms": NAT, "lattice": LATTICE, "atom_types": ["Zn"],
+            "atom_numbers": [30], "atom_pos_red": [[0.0, 0.0, 0.0]]}
     (tmp_path / "base.json").write_text(json.dumps(base))
 
 
@@ -76,3 +77,14 @@ def test_vectors_round_trip(tmp_path):
     for n in range(NMODES):
         np.testing.assert_allclose(vec[0, n, 0, :, 0], np.eye(3)[n], atol=1e-3)
     assert np.all(vec[..., 1] == 0)
+
+
+def test_masses_and_space_group(tmp_path):
+    _write_inputs(tmp_path)
+    d = build(tmp_path / "matdyn.modes", tmp_path / "matdyn.in", tmp_path / "base.json", stride=2)
+    assert d["masses"] == [65.38]
+    sym = d["symmetry"]
+    # one atom in a hexagonal cell: P6/mmm
+    assert sym["number"] == 191
+    assert len(sym["rotations"]) == len(sym["translations"]) == 24
+    assert all(0.0 <= t < 1.0 for row in sym["translations"] for t in row)

@@ -15,6 +15,10 @@ matdyn.modes holds normalised displacements (e / sqrt(m), renormalised), the
 same convention as the Gamma-point vectors of the geometry JSONs, so they are
 used as they are. Every --stride-th q-point is kept to keep the file small.
 
+The file also carries what the page's symmetry analysis needs: the atomic
+masses (to turn displacements back into eigenvectors for the phonon angular
+momentum) and the space-group operations found by spglib.
+
 The force constants carry Z* and eps_inf (ph.x computes them at Gamma in a
 ldisp run), so matdyn adds the LO-TO term, which depends on the direction q
 approaches Gamma. At a Gamma inside the path (K-Gamma-A) matdyn gives one set
@@ -35,6 +39,7 @@ import json
 import re
 
 import numpy as np
+import spglib
 
 _Q_RE = re.compile(r"^\s*q\s*=\s*([-\d.Ee+]+)\s+([-\d.Ee+]+)\s+([-\d.Ee+]+)")
 _FREQ_RE = re.compile(r"freq\s*\(\s*\d+\s*\)\s*=.*=\s*([-\d.Ee+]+)\s*\[cm-1\]")
@@ -96,6 +101,24 @@ def encode_q11_int16(vectors):
     }
 
 
+# standard atomic weights, the amass values of matdyn.in
+ATOMIC_MASS = {"Mo": 95.96, "O": 15.9994, "Zn": 65.38}
+
+
+def space_group(lattice, positions, numbers, symprec=1e-4):
+    """spglib operations {R|t} acting on reduced coordinates: x' = R x + t."""
+    ds = spglib.get_symmetry_dataset((lattice, positions, numbers), symprec=symprec)
+    t = np.round(ds.translations, 8) % 1.0
+    t[np.abs(t - 1.0) < 1e-8] = 0.0
+    return {
+        "international": ds.international,
+        "number": int(ds.number),
+        "point_group": ds.pointgroup,
+        "rotations": ds.rotations.tolist(),
+        "translations": (t + 0.0).tolist(),
+    }
+
+
 def build(modes_file, matdyn_in, base_json, stride=2):
     with open(base_json) as fh:
         base = json.load(fh)
@@ -127,7 +150,6 @@ def build(modes_file, matdyn_in, base_json, stride=2):
     step = np.linalg.norm(np.diff(qcart, axis=0), axis=1) * 2 * np.pi / alat
     dist = np.concatenate([[0.0], np.cumsum(step)])
 
-
     gamma_inside = [i // stride for i, l in zip(hs[1:-1], labels[1:-1]) if l.upper() == "GAMMA"]
     starts = [0] + [g + 1 for g in gamma_inside]
     line_breaks = [[a, b] for a, b in zip(starts, starts[1:] + [len(keep)])]
@@ -141,6 +163,8 @@ def build(modes_file, matdyn_in, base_json, stride=2):
         "eigenvalues": np.round(freqs[keep], 4).tolist(),
         "line_breaks": line_breaks,
         "vectors_compressed": encode_q11_int16(disp[keep]),
+        "masses": [ATOMIC_MASS[t] for t in base["atom_types"]],
+        "symmetry": space_group(lattice, np.array(base["atom_pos_red"]), base["atom_numbers"]),
     }
 
 

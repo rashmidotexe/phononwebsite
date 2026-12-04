@@ -1,0 +1,102 @@
+/* symmetry panel under the ZMO dispersion chart (zumbadispersionsymmetry.js) */
+#plot-chart-area.symmetry-active #highcharts {
+    height: 56%;
+}
+#symmetry-panel {
+    position: absolute;
+    top: 56%;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    overflow-y: auto;
+    border-top: 1px solid #d9dee5;
+    background: #fff;
+    font-size: 12px;
+    color: #1f2937;
+}
+#symmetry-panel .sym-head {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 14px;
+    padding: 6px 10px;
+    background: #f6f8fa;
+    border-bottom: 1px solid #e3e7ec;
+}
+#symmetry-panel .sym-title { font-weight: bold; }
+#symmetry-panel .sym-status { color: #6b7280; font-style: italic; }
+#symmetry-panel .sym-legend { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; }
+#symmetry-panel .sym-chip { display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; }
+#symmetry-panel .sym-chip i { display: inline-block; width: 10px; height: 10px; border-radius: 50%; }
+#symmetry-panel .sym-bar { display: inline-block; width: 110px; height: 10px; border-radius: 2px; }
+#symmetry-panel .sym-bar-label { color: #4b5563; }
+#symmetry-panel .sym-body { padding: 6px 10px 10px 10px; }
+#symmetry-panel .sym-muted { color: #6b7280; }
+#symmetry-panel .sym-warn { color: #b91c1c; }
+#symmetry-panel p { margin: 4px 0; }
+#symmetry-panel .sym-pt {
+    display: inline-block;
+    padding: 0 5px;
+    margin-left: 4px;
+    border-radius: 3px;
+    background: #eef2f7;
+}
+#symmetry-panel table { border-collapse: collapse; width: auto; }
+#symmetry-panel .sym-props th {
+    text-align: left;
+    font-weight: normal;
+    color: #4b5563;
+    padding: 1px 12px 1px 0;
+    white-space: nowrap;
+}
+#symmetry-panel .sym-props td { padding: 1px 0; }
+#symmetry-panel .sym-ct { margin: 8px 0 6px 0; }
+#symmetry-panel .sym-ct th,
+#symmetry-panel .sym-ct td {
+    border: 1px solid #e3e7ec;
+    padding: 2px 7px;
+    text-align: center;
+    white-space: nowrap;
+}
+#symmetry-panel .sym-ct thead th { background: #f6f8fa; }
+#symmetry-panel .sym-ct .sym-class { cursor: pointer; }
+#symmetry-panel .sym-ct .sym-class:hover { background: #e5edf7; }
+#symmetry-panel .sym-ct .sym-basis { text-align: left; color: #4b5563; }
+#symmetry-panel .sym-ct tr.sym-row-active th,
+#symmetry-panel .sym-ct tr.sym-row-active td { background: #fff4d6; font-weight: bold; }
+#symmetry-panel .sym-ct tr.sym-row-set th,
+#symmetry-panel .sym-ct tr.sym-row-set td { background: #fffaeb; }
+#symmetry-panel .sym-ct tr.sym-chi th,
+#symmetry-panel .sym-ct tr.sym-chi td { color: #1d4ed8; border-top: 2px solid #cbd5e1; }
+#symmetry-panel .sym-ops { margin: 4px 0; line-height: 2; }
+#symmetry-panel .sym-ops-label { color: #4b5563; margin-right: 4px; }
+#symmetry-panel .sym-op {
+    font-size: 12px;
+    padding: 1px 7px;
+    margin: 0 2px 0 0;
+    border: 1px solid #c7d0db;
+    border-radius: 3px;
+    background: #fff;
+    cursor: pointer;
+}
+#symmetry-panel .sym-op:hover { background: #eef2f7; }
+#symmetry-panel .sym-op.sym-op-active { background: #2c3e50; border-color: #2c3e50; color: #fff; }
+#symmetry-panel .sym-opbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin: 4px 0 6px 0;
+    padding: 6px 8px;
+    background: #f6f8fa;
+    border-radius: 4px;
+}
+#symmetry-panel .sym-opbar[hidden] { display: none; }
+#symmetry-panel .sym-slider { flex: 1 1 120px; }
+#symmetry-panel .sym-optext { flex-basis: 100%; }
+#symmetry-panel .sym-notes { margin-top: 6px; color: #374151; }
+#symmetry-panel .sym-notes summary { cursor: pointer; color: #2c3e50; }
+#symmetry-panel .sym-notes p { line-height: 1.45; }

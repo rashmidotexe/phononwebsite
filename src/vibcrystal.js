@@ -194,6 +194,15 @@ export class VibCrystal extends StructureViewerBase {
 
         this.fps = 60;
 
+        // Opt-in extras for pages that analyse the modes (ZMO dispersion):
+        // a corner arrow along the phonon wavevector q, the 'q' and 'q-perp'
+        // camera directions, and fixed frames (symmetry operations) that
+        // replace the vibration while they are shown.
+        this.showQVectorHud = false;
+        this.qDirectionHook = null;   // optional k -> cartesian unit vector or null
+        this.symmetryFrame = null;    // { positions: [[x,y,z]], vectors: [[x,y,z]] } per atom
+        this.onStructureRebuilt = null;   // called after the scene is rebuilt
+
         this.arrowcolor = 0xbbffbb;
         this.defaultArrowColor = this.arrowcolor;
         this.defaultBondsColor = this.bondscolor;
@@ -392,6 +401,125 @@ export class VibCrystal extends StructureViewerBase {
     */
         let self = this;
         dom_button.click( function() { self.setCameraDirection(direction) } );
+    }
+
+    // unit vector along q (cartesian) for the selected k-point, or null at q = 0
+    qDirection() {
+        if (typeof this.qDirectionHook === 'function') {
+            return this.qDirectionHook(this.captureK);
+        }
+        let kpoints = this.phonon && this.phonon.kpoints;
+        let q = kpoints && kpoints[this.captureK];
+        if (!q || !this.phonon.lat) { return null; }
+        let b = utils.rec_lat(this.phonon.lat);
+        let v = [0, 1, 2].map((x) => q[0] * b[0][x] + q[1] * b[1][x] + q[2] * b[2][x]);
+        let n = Math.hypot(v[0], v[1], v[2]);
+        return n > 1e-8 ? v.map((x) => x / n) : null;
+    }
+
+    setCameraDirection(direction) {
+        if (direction !== 'q' && direction !== 'q-perp') {
+            super.setCameraDirection(direction);
+            this.needsRender = true;
+            return;
+        }
+        let q = this.qDirection();
+        if (!q || !this.camera) { return; }
+        let qv = new THREE.Vector3(q[0], q[1], q[2]);
+        if (direction === 'q') {
+            // look along q: the wave travels away from the viewer
+            this.camera.position.copy(qv).multiplyScalar(-this.cameraDistance);
+            this.camera.up.set(Math.abs(qv.z) > 0.99 ? 1 : 0, 0, Math.abs(qv.z) > 0.99 ? 0 : 1);
+        } else {
+            // side view with q pointing to the right (and c up when q is in-plane):
+            // looking along f with up u, the screen's right is f x u = q
+            let forward = new THREE.Vector3().crossVectors(new THREE.Vector3(0, 0, 1), qv);
+            if (forward.lengthSq() < 1e-6) { forward.crossVectors(new THREE.Vector3(1, 0, 0), qv); }
+            forward.normalize();
+            this.camera.position.copy(forward).multiplyScalar(-this.cameraDistance);
+            this.camera.up.crossVectors(qv, forward).normalize();
+        }
+        this.camera.lookAt(0, 0, 0);
+        this.needsRender = true;
+    }
+
+    // corner arrow along q next to the cartesian axes (port of Atharv
+    // Maheshwari's addQVectorArrow/drawHUD)
+    updateQVectorHud() {
+        if (!this.showQVectorHud) { return; }
+        if (!this.hudScene) {
+            this.hudScene = new THREE.Scene();
+            this.hudCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 100);
+            this.hudScene.add(new THREE.AmbientLight(0xffffff, 0.6));
+            let light = new THREE.DirectionalLight(0xffffff, 0.8);
+            light.position.set(0, 10, 10);
+            this.hudScene.add(light);
+
+            let material = new THREE.MeshPhongMaterial({ color: 0x16a34a, emissive: 0x0b3d1f, shininess: 60 });
+            let shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 1.0, 16), material);
+            let head = new THREE.Mesh(new THREE.ConeGeometry(0.12, 0.2, 16), material);
+            head.position.y = 0.6;
+            let arrow = new THREE.Group();
+            arrow.add(shaft, head);
+            arrow.rotation.x = Math.PI / 2;        // the group's lookAt aims +z
+            this.qVectorMesh = new THREE.Group();
+            this.qVectorMesh.add(arrow);
+            this.hudScene.add(this.qVectorMesh);
+
+            let label = (text, position, color) => {
+                let canvas = document.createElement('canvas');
+                canvas.width = 64; canvas.height = 64;
+                let ctx = canvas.getContext('2d');
+                ctx.fillStyle = color;
+                ctx.font = 'bold 34px Arial';
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                ctx.fillText(text, 32, 32);
+                let texture = new THREE.CanvasTexture(canvas);
+                let sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: texture, depthTest: false, transparent: true }));
+                sprite.position.copy(position);
+                sprite.scale.set(0.35, 0.35, 0.35);
+                return sprite;
+            };
+            let origin = new THREE.Vector3();
+            [[1, 0, 0, 'x'], [0, 1, 0, 'y'], [0, 0, 1, 'z']].forEach(([x, y, z, name]) => {
+                let dir = new THREE.Vector3(x, y, z);
+                this.hudScene.add(new THREE.ArrowHelper(dir, origin, 0.6, 0x333333, 0.15, 0.1));
+                this.hudScene.add(label(name, dir.clone().multiplyScalar(0.75), '#333333'));
+            });
+            this.qLabel = label('q', new THREE.Vector3(), '#16a34a');
+            this.hudScene.add(this.qLabel);
+        }
+        let q = this.qDirection();
+        this.qVectorMesh.visible = !!q;
+        this.qLabel.visible = !!q;
+        if (q) {
+            let dir = new THREE.Vector3(q[0], q[1], q[2]);
+            this.qVectorMesh.lookAt(dir);
+            this.qLabel.position.copy(dir).multiplyScalar(0.92);
+        }
+        this.needsRender = true;
+    }
+
+    drawQVectorHud() {
+        if (!this.showQVectorHud || !this.hudScene || !this.controls) { return; }
+        let width = this.container.width();
+        let height = this.container.height();
+        let size = Math.max(90, Math.min(width, height) * 0.2);
+        let x = width - size - 10, y = 10;
+        this.renderer.autoClear = false;
+        this.renderer.clearDepth();
+        this.renderer.setViewport(x, y, size, size);
+        this.renderer.setScissor(x, y, size, size);
+        this.renderer.setScissorTest(true);
+        let offset = new THREE.Vector3().subVectors(this.camera.position, this.controls.target).normalize().multiplyScalar(10);
+        this.hudCamera.position.copy(offset);
+        this.hudCamera.up.copy(this.camera.up);
+        this.hudCamera.lookAt(0, 0, 0);
+        this.renderer.render(this.hudScene, this.hudCamera);
+        this.renderer.setScissorTest(false);
+        this.renderer.setViewport(0, 0, width, height);
+        this.renderer.autoClear = true;
     }
 
     setPlayPause(dom_input) {
@@ -1361,6 +1489,8 @@ export class VibCrystal extends StructureViewerBase {
             this.autoBondRulesSourcePhonon = this.phonon;
         }
 
+        this.updateQVectorHud();
+
         if (sameStructure) {
             this.updateDynamicTransforms();
             this.needsRender = true;
@@ -1388,6 +1518,9 @@ export class VibCrystal extends StructureViewerBase {
         this.addStructure(this.atoms,this.phonon.atom_numbers);
         this.addCell(this.phonon.lat);
         this.adjustCovalentRadiiSelect();
+        if (typeof this.onStructureRebuilt === 'function') {
+            this.onStructureRebuilt();
+        }
         if (notifyAppearanceUpdate && typeof this.onAppearanceUpdated === 'function') {
             this.onAppearanceUpdated();
         }
@@ -1493,6 +1626,8 @@ export class VibCrystal extends StructureViewerBase {
 
         //update positions according to vibrational modes
         let arrowmesh = this.arrows ? this.arrowmesh : null;
+        let frame = this.symmetryFrame;
+        if (frame && frame.positions.length !== atomobjects.length) { frame = null; }
         let dummy = this.instanceDummy;
         let s = .5*this.arrowScale/this.amplitude;
         for (let i=0; i<atomobjects.length; i++) {
@@ -1507,6 +1642,10 @@ export class VibCrystal extends StructureViewerBase {
             let x  = atompos.x + vx;
             let y  = atompos.y + vy;
             let z  = atompos.z + vz;
+            if (frame) {
+                [x, y, z] = frame.positions[i];
+                [vx, vy, vz] = frame.vectors[i];
+            }
 
             atom.position.set( x, y, z );
 
@@ -1573,12 +1712,15 @@ export class VibCrystal extends StructureViewerBase {
             return;
         }
 
-        if (!this.paused) {
+        if (this.symmetryFrame) {
+            this.updateDynamicTransforms();
+        } else if (!this.paused) {
             let [phaseRe, phaseIm] = this.getPhaseFactors();
             this.updateDynamicTransforms(phaseRe, phaseIm);
         }
 
         this.renderer.render( this.scene, this.camera );
+        this.drawQVectorHud();
 
         //if the capturer exists then capture
         if (this.capturer) {
