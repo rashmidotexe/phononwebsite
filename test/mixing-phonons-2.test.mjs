@@ -373,6 +373,52 @@ describe('mixing physics: dipole-dipole split and gauge', () => {
         }
     });
 
+    it('gives a D periodic in q, far outside the first zone and on its boundary', async () => {
+        // the reciprocal dipole sum runs over a G list about 0: evaluated at q itself, a
+        // q several reciprocal vectors out lost terms (a folded cell samples q + g there),
+        // and the two equally near points of the zone boundary gave slightly different
+        // sums; together they made a mixture depend on which material came first
+        let spectrum = async (m) => (await solveComplexHermitianWithEigenWasm(m.real, m.imag)).values.sort((p, q) => p - q);
+        for (let [file, name] of [['phonondb-TiO2-mp-2657.json.gz', 'TiO2'], ['phonondb-GaN-wurtzite-mp-804.json.gz', 'GaN']]) {
+            let e = endpoint(file, name);
+            for (let [q, G] of [[[0.13, -0.21, 0.34], [3, -2, 4]], [[0.13, -0.21, 0.34], [1, 0, 0]], [[0.5, 0.2, 0.1], [-1, 0, 0]]]) {
+                let a = await spectrum(e.evaluate(q, null));
+                let b = await spectrum(e.evaluate(q.map((v, k) => v + G[k]), null));
+                let scale = Math.max(...a.map(Math.abs));
+                let diff = Math.max(...a.map((v, i) => Math.abs(v - b[i])));
+                assert.ok(diff < 1e-10 * scale, name + ' ' + JSON.stringify(q) + ' + ' + JSON.stringify(G) + ': ' + diff / scale);
+            }
+        }
+        // the full term built for a skewed cell, as for a common cell of two structures
+        let lattice = [[4.1, 0.3, 0.2], [0.5, 3.7, -0.4], [7.9, -6.6, 5.3]];
+        let red = [[0, 0, 0], [0.5, 0.1, 0.2], [0.27, 0.61, 0.4], [0.8, 0.33, 0.71]];
+        let positions = utils.red_car_list(red, lattice);
+        let born = [1, -1, 1, -1].map((s, i) => [[2 * s, 0.1 * i, 0], [0, 1.8 * s, 0.05], [0.07, 0, 2.2 * s]]);
+        let payload = buildNacPayload(born, [[5, 0.2, 0], [0.2, 4.6, 0.1], [0, 0.1, 6]], 14.4, lattice, [10, 16, 12, 16], positions, 1e-5);
+        let blocks = (q) => {
+            let d = getGonzeDipoleDipole(payload, q);
+            let size = 12;
+            let out = { real: [], imag: [] };
+            for (let x = 0; x < size; x++) {
+                out.real.push([]);
+                out.imag.push([]);
+                for (let y = 0; y < size; y++) {
+                    let v = d[Math.floor(x / 3)][Math.floor(y / 3)][x % 3][y % 3];
+                    out.real[x].push(v[0]);
+                    out.imag[x].push(v[1]);
+                }
+            }
+            return out;
+        };
+        let q = [0.37, -0.12, 0.44];
+        let a = await spectrum(blocks(q));
+        for (let G of [[2, 5, -3], [-1, 1, 1]]) {
+            let b = await spectrum(blocks(q.map((v, k) => v + G[k])));
+            let scale = Math.max(...a.map(Math.abs));
+            assert.ok(Math.max(...a.map((v, i) => Math.abs(v - b[i]))) < 1e-10 * scale, JSON.stringify(G));
+        }
+    });
+
     it('splits off the same short-range part in the primitive cell and in a supercell', () => {
         for (let [file, name, family] of [['phonondb-NaCl-mp-22862.json.gz', 'NaCl', 'rocksalt-ABX2-R3m'], ['phonondb-CaF2-mp-2741.json.gz', 'CaF2', 'fluorite-ABX4-I41a']]) {
             let e = endpoint(file, name);

@@ -210,27 +210,115 @@ function getQCart(direction, primitiveLattice) {
     return multiplyMatrixByVector(inverseLattice, direction);
 }
 
+function reduceIntoZone(qpoint, primitiveLattice) {
+    /*
+    The G list is a sphere about G = 0, so the truncated sum over q + G is accurate
+    only for q near the origin: a q several reciprocal vectors out (a folded cell is
+    sampled at q + g far outside the first zone, and the reduced coordinates of a
+    skewed common cell can be large) loses terms, and D(q + G) no longer equals D(q)
+    up to the gauge phase. Evaluate at q0 = q - G0 instead, G0 the reciprocal lattice
+    vector nearest to q (cartesian; from the rounded reduced q, then moving to a
+    shorter neighbour while there is one), and restore
+        D(q)_ij = exp(2 pi i G0.(r_j - r_i)) D(q0)_ij
+    which the infinite sum satisfies. On the zone boundary several G0 are equally
+    near; the sum is then averaged over all of them, so that the same set of points
+    is evaluated whichever representative of q (and whichever basis of the cell) the
+    caller uses. Returns the representatives: q0 (reduced) and G0 (cartesian, or null
+    for q itself).
+    */
+    let length = (shift) => {
+        let c = getQCart(qpoint.map((v, k) => v - shift[k]), primitiveLattice);
+        return c[0] * c[0] + c[1] * c[1] + c[2] * c[2];
+    };
+    let shift = qpoint.map((v) => Math.round(v));
+    let best = length(shift);
+    let zero = length([0, 0, 0]);
+    if (zero <= best) {
+        shift = [0, 0, 0];
+        best = zero;
+    }
+    // two steps along each axis: a skewed cell (a common cell of two structures) can
+    // need more than one to reach a shorter vector
+    for (let improved = true; improved;) {
+        improved = false;
+        for (let a = -2; a <= 2; a++) {
+            for (let b = -2; b <= 2; b++) {
+                for (let c = -2; c <= 2; c++) {
+                    let trial = [shift[0] + a, shift[1] + b, shift[2] + c];
+                    let value = length(trial);
+                    if (value < best * (1 - 1e-9)) {
+                        best = value;
+                        shift = trial;
+                        improved = true;
+                    }
+                }
+            }
+        }
+    }
+    // the equally near ones: neighbours of the nearest
+    let out = [];
+    for (let a = -2; a <= 2; a++) {
+        for (let b = -2; b <= 2; b++) {
+            for (let c = -2; c <= 2; c++) {
+                let trial = [shift[0] + a, shift[1] + b, shift[2] + c];
+                if (length(trial) <= best * (1 + 1e-9)) {
+                    let none = trial.every((v) => v === 0);
+                    out.push({
+                        reduced: none ? qpoint : qpoint.map((v, k) => v - trial[k]),
+                        shift: none ? null : getQCart(trial, primitiveLattice),
+                    });
+                }
+            }
+        }
+    }
+    return out;
+}
+
+function shiftPhase(shift, positionsCar, i, j) {
+    // exp(2 pi i G0.(r_j - r_i)) as [cos, sin]
+    let angle = 2 * Math.PI * (shift[0] * (positionsCar[j][0] - positionsCar[i][0]) +
+        shift[1] * (positionsCar[j][1] - positionsCar[i][1]) + shift[2] * (positionsCar[j][2] - positionsCar[i][2]));
+    return [Math.cos(angle), Math.sin(angle)];
+}
+
 export function getGonzeReciprocalCorrection(payload, qpoint, qDirection = null) {
     if (!payload.nac || payload.nac.method !== 'gonze') {
         return null;
     }
-
-    let qCart = getQCart(qpoint, payload.primitive_lattice);
-    if (!qCart) {
+    if (!getQCart(qpoint, payload.primitive_lattice)) {
         return null;
     }
     let qDirectionCart = qDirection ? getQCart(qDirection, payload.primitive_lattice) : null;
-    let ddPart = getDdTensorPart(
-        payload.nac.g_list,
-        qCart,
-        qDirectionCart,
-        payload.nac.dielectric,
-        payload.nac.positions_car,
-        payload.nac.lambda,
-        payload.nac.q_direction_tolerance || 1e-5
-    );
-    let dd = multiplyBorns(ddPart, payload.nac.born);
     let natoms = payload.masses.length;
+    let zones = reduceIntoZone(qpoint, payload.primitive_lattice);
+    let dd = null;
+    for (let zone of zones) {
+        let ddPart = getDdTensorPart(
+            payload.nac.g_list,
+            getQCart(zone.reduced, payload.primitive_lattice),
+            qDirectionCart,
+            payload.nac.dielectric,
+            payload.nac.positions_car,
+            payload.nac.lambda,
+            payload.nac.q_direction_tolerance || 1e-5
+        );
+        let part = multiplyBorns(ddPart, payload.nac.born);
+        if (!dd) {
+            dd = createComplexBlockTensor(natoms);
+        }
+        for (let i = 0; i < natoms; i++) {
+            for (let j = 0; j < natoms; j++) {
+                let [c, sn] = zone.shift ? shiftPhase(zone.shift, payload.nac.positions_car, i, j) : [1, 0];
+                for (let alpha = 0; alpha < 3; alpha++) {
+                    for (let beta = 0; beta < 3; beta++) {
+                        let value = part[i][j][alpha][beta];
+                        dd[i][j][alpha][beta][0] += (value[0] * c - value[1] * sn) / zones.length;
+                        dd[i][j][alpha][beta][1] += (value[0] * sn + value[1] * c) / zones.length;
+                    }
+                }
+            }
+        }
+    }
 
     for (let i = 0; i < natoms; i++) {
         for (let alpha = 0; alpha < 3; alpha++) {
@@ -564,8 +652,7 @@ export function addReciprocalDipoleDipole(payload, qpoint, qDirection, matrix, f
     // factor x getGonzeReciprocalCorrection(payload, qpoint, qDirection), added to matrix
     let nac = payload.nac;
     let natoms = payload.masses.length;
-    let qCart = getQCart(qpoint, payload.primitive_lattice);
-    if (!qCart) {
+    if (!qpoint || !getQCart(qpoint, payload.primitive_lattice)) {
         return;
     }
     let qDirectionCart = qDirection ? getQCart(qDirection, payload.primitive_lattice) : null;
@@ -575,72 +662,101 @@ export function addReciprocalDipoleDipole(payload, qpoint, qDirection, matrix, f
     let l2 = 4 * nac.lambda * nac.lambda;
     let gList = nac.g_list;
     let { zg, phase } = getReciprocalCache(payload);
-    // Z_i^T q, and Z_i^T of the q direction
-    let zq = new Float64Array(natoms * 3);
+    let size = 3 * natoms;
+    // Z_i^T of the q direction
     let zd = qDirectionCart ? new Float64Array(natoms * 3) : null;
-    for (let i = 0; i < natoms; i++) {
-        let Z = born[i];
-        for (let a = 0; a < 3; a++) {
-            zq[i * 3 + a] = Z[0][a] * qCart[0] + Z[1][a] * qCart[1] + Z[2][a] * qCart[2];
-            if (zd) {
+    if (zd) {
+        for (let i = 0; i < natoms; i++) {
+            let Z = born[i];
+            for (let a = 0; a < 3; a++) {
                 zd[i * 3 + a] = Z[0][a] * qDirectionCart[0] + Z[1][a] * qDirectionCart[1] + Z[2][a] * qDirectionCart[2];
             }
         }
     }
-    let size = 3 * natoms;
+    let zones = reduceIntoZone(qpoint, payload.primitive_lattice);
+    // the blocks i <= j: the sum at each representative q0, with its gauge phase,
+    // averaged over the representatives
+    let sumRe = new Float64Array(size * size);
+    let sumIm = new Float64Array(size * size);
     let accRe = new Float64Array(size * size);
     let accIm = new Float64Array(size * size);
+    let zq = new Float64Array(natoms * 3);
     let uRe = new Float64Array(size);
     let uIm = new Float64Array(size);
-    for (let g = 0; g < gList.length; g++) {
-        let G = gList[g];
-        let k0 = G[0] + qCart[0];
-        let k1 = G[1] + qCart[1];
-        let k2 = G[2] + qCart[2];
-        let p;
-        let useDirection = false;
-        if (Math.sqrt(k0 * k0 + k1 * k1 + k2 * k2) < tolerance) {
-            if (!qDirectionCart) {
-                continue;
-            }
-            let part = getDielectricPart(qDirectionCart, dielectric);
-            if (!(Math.abs(part) > 1e-16)) {
-                continue;
-            }
-            p = 1 / part;
-            useDirection = true;
-        } else {
-            let part = getDielectricPart([k0, k1, k2], dielectric);
-            if (!(Math.abs(part) > 1e-16)) {
-                continue;
-            }
-            p = Math.exp(-part / l2) / part;
-        }
-        if (p === 0) {
-            continue;
-        }
-        let sqrtP = Math.sqrt(Math.abs(p));
-        let sign = p < 0 ? -1 : 1;
+    for (let zone of zones) {
+        let qCart = getQCart(zone.reduced, payload.primitive_lattice);
+        // Z_i^T q
         for (let i = 0; i < natoms; i++) {
-            let c = phase[(g * natoms + i) * 2];
-            let s = phase[(g * natoms + i) * 2 + 1];
+            let Z = born[i];
             for (let a = 0; a < 3; a++) {
-                let v = useDirection ? zd[i * 3 + a] : zg[(g * natoms + i) * 3 + a] + zq[i * 3 + a];
-                uRe[i * 3 + a] = v * c * sqrtP;
-                uIm[i * 3 + a] = v * s * sqrtP;
+                zq[i * 3 + a] = Z[0][a] * qCart[0] + Z[1][a] * qCart[1] + Z[2][a] * qCart[2];
             }
         }
-        // acc_xy += sign u_x conj(u_y), for the blocks i <= j
+        accRe.fill(0);
+        accIm.fill(0);
+        for (let g = 0; g < gList.length; g++) {
+            let G = gList[g];
+            let k0 = G[0] + qCart[0];
+            let k1 = G[1] + qCart[1];
+            let k2 = G[2] + qCart[2];
+            let p;
+            let useDirection = false;
+            if (Math.sqrt(k0 * k0 + k1 * k1 + k2 * k2) < tolerance) {
+                if (!qDirectionCart) {
+                    continue;
+                }
+                let part = getDielectricPart(qDirectionCart, dielectric);
+                if (!(Math.abs(part) > 1e-16)) {
+                    continue;
+                }
+                p = 1 / part;
+                useDirection = true;
+            } else {
+                let part = getDielectricPart([k0, k1, k2], dielectric);
+                if (!(Math.abs(part) > 1e-16)) {
+                    continue;
+                }
+                p = Math.exp(-part / l2) / part;
+            }
+            if (p === 0) {
+                continue;
+            }
+            let sqrtP = Math.sqrt(Math.abs(p));
+            let sign = p < 0 ? -1 : 1;
+            for (let i = 0; i < natoms; i++) {
+                let c = phase[(g * natoms + i) * 2];
+                let s = phase[(g * natoms + i) * 2 + 1];
+                for (let a = 0; a < 3; a++) {
+                    let v = useDirection ? zd[i * 3 + a] : zg[(g * natoms + i) * 3 + a] + zq[i * 3 + a];
+                    uRe[i * 3 + a] = v * c * sqrtP;
+                    uIm[i * 3 + a] = v * s * sqrtP;
+                }
+            }
+            // acc_xy += sign u_x conj(u_y), for the blocks i <= j
+            for (let i = 0; i < natoms; i++) {
+                for (let x = 3 * i; x < 3 * i + 3; x++) {
+                    let ar = uRe[x] * sign;
+                    let ai = uIm[x] * sign;
+                    let row = x * size;
+                    for (let y = 3 * i; y < size; y++) {
+                        let br = uRe[y];
+                        let bi = uIm[y];
+                        accRe[row + y] += ar * br + ai * bi;
+                        accIm[row + y] += ai * br - ar * bi;
+                    }
+                }
+            }
+        }
+        let weight = 1 / zones.length;
         for (let i = 0; i < natoms; i++) {
-            for (let x = 3 * i; x < 3 * i + 3; x++) {
-                let ar = uRe[x] * sign;
-                let ai = uIm[x] * sign;
-                let row = x * size;
-                for (let y = 3 * i; y < size; y++) {
-                    let br = uRe[y];
-                    let bi = uIm[y];
-                    accRe[row + y] += ar * br + ai * bi;
-                    accIm[row + y] += ai * br - ar * bi;
+            for (let j = i; j < natoms; j++) {
+                let [c, sn] = zone.shift && i !== j ? shiftPhase(zone.shift, nac.positions_car, i, j) : [1, 0];
+                for (let a = 0; a < 3; a++) {
+                    for (let b = 0; b < 3; b++) {
+                        let index = (3 * i + a) * size + 3 * j + b;
+                        sumRe[index] += weight * (accRe[index] * c - accIm[index] * sn);
+                        sumIm[index] += weight * (accRe[index] * sn + accIm[index] * c);
+                    }
                 }
             }
         }
@@ -651,8 +767,8 @@ export function addReciprocalDipoleDipole(payload, qpoint, qDirection, matrix, f
             let scale = factor * nac.nac_factor / Math.sqrt(payload.masses[i] * payload.masses[j]);
             for (let a = 0; a < 3; a++) {
                 for (let b = 0; b < 3; b++) {
-                    let re = accRe[(3 * i + a) * size + 3 * j + b];
-                    let im = accIm[(3 * i + a) * size + 3 * j + b];
+                    let re = sumRe[(3 * i + a) * size + 3 * j + b];
+                    let im = sumIm[(3 * i + a) * size + 3 * j + b];
                     if (i === j) {
                         re -= ddQ0.real[i][a][b];
                         im -= ddQ0.imag[i][a][b];
