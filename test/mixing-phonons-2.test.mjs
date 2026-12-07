@@ -13,6 +13,7 @@ import {
     computeReferenceEigenvalues,
     binaryAsSuperstructure,
     buildNacPayload,
+    fullMatrix,
 } from '../src/mixingphonons.js';
 import { getGonzeDipoleDipole, getGonzeReciprocalCorrection } from '../src/gonze.js';
 import { solveComplexHermitianWithEigenWasm } from '../src/eigenwasm.js';
@@ -219,6 +220,8 @@ describe('transition-metal dichalcogenide mixing', () => {
         let mp = buildMixingEndpoint(loadFixture('mpdb-MoSe2-3R-mp-7581-trimmed.json.gz'), { name: 'MoSe2' });
         assert.equal(mp.family, 'tmd-3R');
         let relative = (a, b) => {
+            a = fullMatrix(a);
+            b = fullMatrix(b);
             let n = 0;
             let d = 0;
             a.real.forEach((row, i) => row.forEach((v, j) => {
@@ -897,7 +900,7 @@ describe('mixing on a common cell: a dielectric tensor that is not quite symmetr
         let light = sampleMixingPair(...pair(), { firstOnly: true });
         assert.equal(light.matrices2.length, 0);
         assert.equal(light.matrices1.length, full.matrices1.length);
-        assert.equal(maxAbsDiff(light.shortRange2[1].real, full.shortRange2[1].real), 0);
+        assert.equal(maxAbsDiff(fullMatrix(light.shortRange2[1]).real, fullMatrix(full.shortRange2[1]).real), 0);
         let options = { vectors: false, weights: false };
         let a = await computeMixedPhonon(full, 0.3, 0.3, options);
         let b = await computeMixedPhonon(light, 0.3, 0.3, options);
@@ -931,6 +934,31 @@ describe('mixing on a common cell: a strongly skewed supercell', () => {
         for (let k of gammas) {
             let near = mixed.eigenvalues[k].map(Math.abs).sort((p, q) => p - q);
             assert.ok(near[2] < 0.05, String(near[2]));
+        }
+    });
+});
+
+describe('mixing on a common cell: the basis of the cell', () => {
+    it('gives the same dipole-dipole term in a strongly skewed basis of the same lattice', () => {
+        // a common cell comes in the basis of whichever material is first; on the zone
+        // boundary the images of q were searched near the rounded q, which in a skewed
+        // basis missed some of the equally near ones (1e-6 relative here, 3e-3 cm-1 in
+        // Cu3PS4 + Li2ZrO3 against the materials swapped)
+        let lattice = [[3.1, 0, 0], [0, 4.3, 0], [0, 0, 5.2]];
+        let U = [[1, 9, 4], [0, 1, 6], [0, 0, 1]];
+        let skewed = U.map((row) => [0, 1, 2].map((d) => row[0] * lattice[0][d] + row[1] * lattice[1][d] + row[2] * lattice[2][d]));
+        let positionsCar = [[0, 0, 0], [1.2, 2.0, 2.9]];
+        let born = [[[2.1, 0.2, 0], [0.1, 1.8, 0], [0, 0, 2.4]], [[-2.1, -0.2, 0], [-0.1, -1.8, 0], [0, 0, -2.4]]];
+        let dielectric = [[5.5, 0.3, 0], [0.3, 6.1, 0], [0, 0, 7.2]];
+        let payload = (cell) => buildNacPayload(born, dielectric, 14.4, cell, [20, 30], positionsCar, 1e-5);
+        for (let q of [[0, 0.5, 0.5], [0.5, 0.5, 0.5], [0.3, 0.1, 0.5]]) {
+            // the same q in the skewed basis: q' = U q
+            let q2 = U.map((row) => row[0] * q[0] + row[1] * q[1] + row[2] * q[2]);
+            let a = getGonzeDipoleDipole(payload(lattice), q).flat(4);
+            let b = getGonzeDipoleDipole(payload(skewed), q2).flat(4);
+            let scale = Math.max(...a.map(Math.abs));
+            let worst = Math.max(...a.map((v, i) => Math.abs(v - b[i]))) / scale;
+            assert.ok(worst < 1e-12, `${JSON.stringify(q)}: ${worst}`);
         }
     });
 });

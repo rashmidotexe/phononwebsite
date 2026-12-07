@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, it } from 'node:test';
 
-import { computeMixedPhonon } from '../src/mixingphonons.js';
+import { computeMixedPhonon, fullMatrix } from '../src/mixingphonons.js';
 import { preparePair, samplePair } from '../src/mixingjobs.js';
 import { getNeighbourShells } from '../src/dynamicalmatrix.js';
 
@@ -46,7 +46,7 @@ describe('neighbour coupling: force constants of one shell scaled', () => {
         let plain = samplePair([read(ALN), read(ALN)], ENTRIES, [null, null]);
         let unit = samplePair([read(ALN), read(ALN)], ENTRIES, [null, null], { shell: 1, factor: 1 });
         plain.matrices1.forEach((matrix, k) => {
-            assert.equal(largestDifference(matrix.real, unit.matrices1[k].real), 0);
+            assert.equal(largestDifference(fullMatrix(matrix).real, fullMatrix(unit.matrices1[k]).real), 0);
         });
     });
 

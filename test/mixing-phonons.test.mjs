@@ -15,6 +15,7 @@ import {
     wurtziteAsSuperstructure,
     binaryAsSuperstructure,
     getWorldMixing,
+    fullMatrix,
 } from '../src/mixingphonons.js';
 import { solveComplexHermitianWithEigenWasm } from '../src/eigenwasm.js';
 import * as utils from '../src/utils.js';
@@ -456,6 +457,8 @@ describe('chalcopyrite dynamical-matrix mixing', () => {
         }
         assert.equal(atGamma.length, 3);
         let relative = (a, b) => {
+            a = fullMatrix(a);
+            b = fullMatrix(b);
             let num = 0;
             let den = 0;
             for (let i = 0; i < 24; i++) {
@@ -503,6 +506,8 @@ describe('wurtzite dynamical-matrix mixing', () => {
         return worst;
     };
     let relative = (a, b) => {
+        a = fullMatrix(a);
+        b = fullMatrix(b);
         let num = 0;
         let den = 0;
         for (let i = 0; i < a.real.length; i++) {
@@ -1071,6 +1076,8 @@ describe('ternary fluorite dynamical-matrix mixing', () => {
         let pdb = endpoint('phonondb-LiMgN-mp-37906.json.gz', 'LiMgN');
         let mp = buildMixingEndpoint(loadFixture('mpdb-LiMgN-mp-37906-trimmed.json.gz'), { name: 'LiMgN' });
         let relative = (a, b) => {
+            a = fullMatrix(a);
+            b = fullMatrix(b);
             let n = 0;
             let d = 0;
             a.real.forEach((row, i) => row.forEach((v, j) => {

@@ -106,7 +106,7 @@
  */
 
 import { buildDynamicalMatrixBlocks } from './dynamicalmatrix.js';
-import { addReciprocalDipoleDipole, addGonzeRealSpaceRemainder, addGonzeDipoleDipole } from './gonze.js';
+import { addReciprocalDipoleDipole, addGonzeRealSpaceRemainder, addGonzeDipoleDipole, reducedLatticeBasis } from './gonze.js';
 import { solveComplexHermitianWithEigenWasm } from './eigenwasm.js';
 import * as atomic_data from './atomic_data.js';
 import * as utils from './utils.js';
@@ -145,6 +145,53 @@ function zeroMatrix(size) {
         imag.push(new Array(size).fill(0));
     }
     return { real: real, imag: imag };
+}
+
+function packHermitian(matrix) {
+    /*
+    a hermitian D as its lower triangle (with the diagonal), row by row, in two
+    Float64Arrays: half the numbers of the full matrix, and the part the solver
+    reads (Eigen's SelfAdjointEigenSolver). Entry (r, c), r >= c, is at
+    r (r + 1) / 2 + c; (c, r) is its complex conjugate.
+    */
+    let size = matrix.real.length;
+    let re = new Float64Array(size * (size + 1) / 2);
+    let im = new Float64Array(re.length);
+    let v = 0;
+    for (let r = 0; r < size; r++) {
+        let rowRe = matrix.real[r];
+        let rowIm = matrix.imag[r];
+        for (let c = 0; c <= r; c++) {
+            re[v] = rowRe[c];
+            im[v] = rowIm[c];
+            v++;
+        }
+    }
+    return { size: size, re: re, im: im };
+}
+
+export function fullMatrix(matrix) {
+    // the full { real, imag } matrix of a packed one (packHermitian); a full one as it is
+    if (matrix.real) {
+        return matrix;
+    }
+    let size = matrix.size;
+    let out = zeroMatrix(size);
+    let v = 0;
+    for (let r = 0; r < size; r++) {
+        let rowRe = out.real[r];
+        let rowIm = out.imag[r];
+        for (let c = 0; c <= r; c++) {
+            rowRe[c] = matrix.re[v];
+            rowIm[c] = matrix.im[v];
+            if (c < r) {
+                out.real[c][r] = matrix.re[v];
+                out.imag[c][r] = -matrix.im[v];
+            }
+            v++;
+        }
+    }
+    return out;
 }
 
 function scaleMatrix(matrix, factor) {
@@ -3597,7 +3644,7 @@ const LATTICE_WORLDS = {
 // the doubled CsCl cell of the fcc world: rows of rocksaltLattice(2 b) in the basis b I
 const CSCL_TO_FCC = [[0, 1, 1], [1, 0, 1], [1, 1, 0]];
 // mixtures of more sites are not offered (a slider step would take too long)
-const MAX_UNION_SITES = 256;
+const MAX_UNION_SITES = 320;
 // above this many sites the band path is sampled more coarsely: a slider step costs
 // about (q-points) x (sites)^3 and keeps (q-points) x (sites)^2 numbers, so the
 // points per segment go as (THIN_SITES / sites)^1.5, at least 3
@@ -5136,17 +5183,18 @@ export function sampleMixingPair(endpoint1, endpoint2, options = {}) {
             let t = k / (segment.npoints - 1);
             let q = lerpQ(segment.qA, segment.qB, t);
             qpoints.push(q);
-            matrices1.push(toCanonical(endpoint1, segment.sample1(t)));
+            // every D is kept packed (packHermitian: half the memory)
+            matrices1.push(packHermitian(toCanonical(endpoint1, segment.sample1(t))));
             // sampled even when not kept: a folded cell's short-range part starts
             // from the D(q) it sampled last
-            let full2 = toCanonical(endpoint2, segment.sample2(t));
+            let full2 = segment.sample2(t);
             if (keep2) {
-                matrices2.push(full2);
+                matrices2.push(packHermitian(toCanonical(endpoint2, full2)));
             }
             full2 = null;
             if (recomputeNac) {
-                shortRange1.push(realSpace1(toCanonical(endpoint1, segment.sampleShortRange1(t)), q));
-                shortRange2.push(realSpace2(toCanonical(endpoint2, segment.sampleShortRange2(t)), q));
+                shortRange1.push(packHermitian(realSpace1(toCanonical(endpoint1, segment.sampleShortRange1(t)), q)));
+                shortRange2.push(packHermitian(realSpace2(toCanonical(endpoint2, segment.sampleShortRange2(t)), q)));
                 qDirections.push(isGamma(q) ? [
                     segment.qB[0] - segment.qA[0],
                     segment.qB[1] - segment.qA[1],
@@ -5193,9 +5241,9 @@ async function diagonalize(matrix, vectors = 'nested') {
 async function solveAlongPath(qpoints, build, correctionFor, options, displace, groups) {
     /*
     the frequencies, displacements and atom-type weights of a mixture along the path,
-    one q-point at a time (only one D(q) is kept at once, two with the acoustic
-    correction):
-        build(k)              D(q_k), mass-weighted
+    one q-point at a time (only one D(q) is kept at once):
+        build(k)              D(q_k), mass-weighted; it may return the same matrix
+                              (overwritten) every time
         correctionFor(D(G))   correct(D, q) from the uncorrected D(Gamma), or null
         displace(re, im, a)   the displacement [re, im] of atom a for a component of
                               a mass-weighted eigenvector
@@ -5219,6 +5267,10 @@ async function solveAlongPath(qpoints, build, correctionFor, options, displace, 
     if (correctionFor && gamma >= 0) {
         gammaMatrix = build(gamma);
         correct = correctionFor(gammaMatrix);
+        if (indices[0] !== gamma) {
+            // the next build may overwrite it: D(Gamma) is built again in its turn
+            gammaMatrix = null;
+        }
     }
     let ngroups = groups.reduce((most, t) => Math.max(most, t + 1), 0);
     let eigenvalues = qpoints.map(() => []);
@@ -5310,7 +5362,7 @@ export async function computeReferenceEigenvalues(sampled, options = {}) {
     let report = progressReporter(options, sampled.qpoints.length);
     let eigenvalues = [];
     for (let k = 0; k < sampled.qpoints.length; k++) {
-        eigenvalues.push((await diagonalize(sampled.matrices1[k], 'none')).frequencies);
+        eigenvalues.push((await diagonalize(fullMatrix(sampled.matrices1[k]), 'none')).frequencies);
         await report(k + 1);
     }
     return eigenvalues;
@@ -5550,12 +5602,20 @@ function acousticSumRuleCorrection(gammaMatrix, masses, positionsRed, lattice = 
 
     // the lattice vectors to add to tau_j - tau_i: none, or the shortest images.
     // A skewed cell (the Hermite form of a common supercell) can put the shortest
-    // image a few cells away from the rounded difference: 7^3 shifts are tried for
-    // each of the N^2 pairs (12 million for 192 sites), so with plain numbers
+    // image many cells away from the rounded difference, by how much depends on the
+    // basis the common cell is written in (and so on which material comes first):
+    // the search runs in an LLL-reduced basis of the same lattice, where 7^3 shifts
+    // of the rounded difference cover it, for each of the N^2 pairs (12 million for
+    // 192 sites), so with plain numbers
     let images = [];
+    let reduced = lattice ? reducedLatticeBasis(lattice) : null;
+    let basis = reduced ? reduced.basis : null;
+    // reduced coordinates in the original basis = those in the reduced one times U
+    let U = reduced ? reduced.U : null;
+    let toReduced = reduced ? mat.matrix_inverse(U).map((row) => row.map(Math.round)) : null;
     let cartesianOf = (u0, u1, u2, out) => {
         for (let k = 0; k < 3; k++) {
-            out[k] = u0 * lattice[0][k] + u1 * lattice[1][k] + u2 * lattice[2][k];
+            out[k] = u0 * basis[0][k] + u1 * basis[1][k] + u2 * basis[2][k];
         }
         return out[0] * out[0] + out[1] * out[1] + out[2] * out[2];
     };
@@ -5567,9 +5627,12 @@ function acousticSumRuleCorrection(gammaMatrix, masses, positionsRed, lattice = 
                 images[i].push([[0, 0, 0]]);
                 continue;
             }
-            let d0 = positionsRed[j][0] - positionsRed[i][0];
-            let d1 = positionsRed[j][1] - positionsRed[i][1];
-            let d2 = positionsRed[j][2] - positionsRed[i][2];
+            let e0 = positionsRed[j][0] - positionsRed[i][0];
+            let e1 = positionsRed[j][1] - positionsRed[i][1];
+            let e2 = positionsRed[j][2] - positionsRed[i][2];
+            let d0 = e0 * toReduced[0][0] + e1 * toReduced[1][0] + e2 * toReduced[2][0];
+            let d1 = e0 * toReduced[0][1] + e1 * toReduced[1][1] + e2 * toReduced[2][1];
+            let d2 = e0 * toReduced[0][2] + e1 * toReduced[1][2] + e2 * toReduced[2][2];
             let b0 = -Math.round(d0);
             let b1 = -Math.round(d1);
             let b2 = -Math.round(d2);
@@ -5590,7 +5653,9 @@ function acousticSumRuleCorrection(gammaMatrix, masses, positionsRed, lattice = 
                 for (let n1 = -3; n1 <= 3; n1++) {
                     for (let n2 = -3; n2 <= 3; n2++) {
                         if (cartesianOf(d0 + (b0 + n0), d1 + (b1 + n1), d2 + (b2 + n2), scratch) < limit) {
-                            found.push([b0 + n0, b1 + n1, b2 + n2]);
+                            // the shift back in the original basis
+                            let m = [b0 + n0, b1 + n1, b2 + n2];
+                            found.push([0, 1, 2].map((k) => m[0] * U[0][k] + m[1] * U[1][k] + m[2] * U[2][k]));
                         }
                     }
                 }
@@ -5647,7 +5712,7 @@ function realSpaceDipoleRemover(endpoint) {
     end-member's canonical cell, so that what is mixed linearly is D minus the full,
     lambda-independent dipole-dipole term (getGonzeDipoleDipole), which the mixture
     rebuilds from the mixed Born charges and dielectric tensor. Returns
-    (matrix, q) -> a copy without it, one q-point at a time.
+    (matrix, q) -> the matrix without it (changed in place), one q-point at a time.
     */
     let lattice = endpointLattice(endpoint);
     let positions = endpointPositions(endpoint);
@@ -5656,9 +5721,8 @@ function realSpaceDipoleRemover(endpoint) {
         endpoint.nac.lambda || null);
     let factorSq = endpoint.frequencyFactor * endpoint.frequencyFactor;
     return (matrix, q) => {
-        let out = { real: matrix.real.map((row) => row.slice()), imag: matrix.imag.map((row) => row.slice()) };
-        addGonzeRealSpaceRemainder(payload, q, out, -factorSq);
-        return out;
+        addGonzeRealSpaceRemainder(payload, q, matrix, -factorSq);
+        return matrix;
     };
 }
 
@@ -5916,8 +5980,8 @@ export async function computeMixedPhonon(sampled, x, massFraction = x, options =
     // u, tilts, ordered anions). Unchanged at Gamma.
     let positions1 = endpointPositions(endpoint1);
     let positions2 = endpointPositions(endpoint2);
-    let gauge1 = (matrix, q) => changeGauge(matrix, q, positions1, positionsRed);
-    let gauge2 = (matrix, q) => changeGauge(matrix, q, positions2, positionsRed);
+    let gauge1 = (matrix, q) => changeGauge(fullMatrix(matrix), q, positions1, positionsRed);
+    let gauge2 = (matrix, q) => changeGauge(fullMatrix(matrix), q, positions2, positionsRed);
 
     let build = (k) => {
         let q = sampled.qpoints[k];
@@ -6066,17 +6130,28 @@ async function computeUnionMixedPhonon(sampled, x, massFraction, options = {}) {
     }
     let factorSq = recompute ? endpoint1.frequencyFactor * endpoint1.frequencyFactor : 1;
 
+    let packed = (matrix) => (matrix.real ? packHermitian(matrix) : matrix);
+    // one matrix for every q-point (solveAlongPath keeps only one at a time): a new
+    // one per q-point would leave tens of MB of garbage each for a large cell
+    let out = null;
     let build = (k) => {
         let q = sampled.qpoints[k];
         // the gauge change (changeGauge) applied while the blocks are added, without
-        // a copy of either matrix
+        // a copy of either matrix; the end-members' D are packed (packHermitian) and
+        // so is the sum: the blocks below the diagonal are added, those above are
+        // their conjugates
         let parts = [
-            [map1, endpoint1, recompute ? sampled.shortRange1[k] : sampled.matrices1[k], 1 - x, gaugePhases(q, from1, to1)],
-            [map2, endpoint2, recompute ? sampled.shortRange2[k] : sampled.matrices2[k], x, gaugePhases(q, from2, to2)],
+            [map1, endpoint1, packed(recompute ? sampled.shortRange1[k] : sampled.matrices1[k]), 1 - x, gaugePhases(q, from1, to1)],
+            [map2, endpoint2, packed(recompute ? sampled.shortRange2[k] : sampled.matrices2[k]), x, gaugePhases(q, from2, to2)],
         ];
-        let out = zeroMatrix(3 * natoms);
+        if (out) {
+            out.real.forEach((row) => row.fill(0));
+            out.imag.forEach((row) => row.fill(0));
+        } else {
+            out = zeroMatrix(3 * natoms);
+        }
         for (let a = 0; a < natoms; a++) {
-            for (let b = 0; b < natoms; b++) {
+            for (let b = 0; b <= a; b++) {
                 let norm = 1 / Math.sqrt(masses[active[a]] * masses[active[b]]);
                 for (let [map, endpoint, d, weight, phases] of parts) {
                     let i = map[active[a]];
@@ -6093,16 +6168,35 @@ async function computeUnionMixedPhonon(sampled, x, massFraction, options = {}) {
                         s = w * (phases.sin[j] * phases.cos[i] - phases.cos[j] * phases.sin[i]);
                     }
                     for (let alpha = 0; alpha < 3; alpha++) {
-                        let rowRe = d.real[3 * i + alpha];
-                        let rowIm = d.imag[3 * i + alpha];
+                        let row = 3 * i + alpha;
                         let outRe = out.real[3 * a + alpha];
                         let outIm = out.imag[3 * a + alpha];
                         for (let beta = 0; beta < 3; beta++) {
-                            let re = rowRe[3 * j + beta];
-                            let im = rowIm[3 * j + beta];
+                            let column = 3 * j + beta;
+                            let re;
+                            let im;
+                            if (row >= column) {
+                                let v = row * (row + 1) / 2 + column;
+                                re = d.re[v];
+                                im = d.im[v];
+                            } else {
+                                let v = column * (column + 1) / 2 + row;
+                                re = d.re[v];
+                                im = -d.im[v];
+                            }
                             outRe[3 * b + beta] += re * c - im * s;
                             outIm[3 * b + beta] += re * s + im * c;
                         }
+                    }
+                }
+            }
+        }
+        for (let a = 0; a < natoms; a++) {
+            for (let b = 0; b < a; b++) {
+                for (let alpha = 0; alpha < 3; alpha++) {
+                    for (let beta = 0; beta < 3; beta++) {
+                        out.real[3 * b + beta][3 * a + alpha] = out.real[3 * a + alpha][3 * b + beta];
+                        out.imag[3 * b + beta][3 * a + alpha] = -out.imag[3 * a + alpha][3 * b + beta];
                     }
                 }
             }
