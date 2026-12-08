@@ -30,6 +30,9 @@ let modulePromise = null;
 let moduleInstance = null;
 let solveHermitianEigen = null;
 let solveHermitianValues = null;
+let matrixBuffer = null;
+let solveBufferValues = null;
+let rankUpdater = null;
 
 export async function initEigenWasmSolver() {
     if (moduleInstance) {
@@ -48,6 +51,14 @@ export async function initEigenWasmSolver() {
                 solveHermitianValues = typeof module._solve_hermitian_eigenvalues === 'function'
                     ? module.cwrap('solve_hermitian_eigenvalues', 'number', ['number', 'number', 'number'])
                     : null;
+                // the matrix written straight into the solver's own buffer (one copy)
+                if (typeof module._matrix_buffer === 'function' && module.HEAPF64) {
+                    matrixBuffer = module.cwrap('matrix_buffer', 'number', ['number']);
+                    solveBufferValues = module.cwrap('solve_buffer_eigenvalues', 'number', ['number', 'number']);
+                }
+                if (typeof module._hermitian_rank_update === 'function' && module.HEAPF64) {
+                    rankUpdater = createRankUpdater(module);
+                }
                 return moduleInstance;
             })
             .catch((error) => {
@@ -72,6 +83,24 @@ export async function solveComplexHermitianWithEigenWasm(matrixReal, matrixImag,
         return {
             values: [],
             vectors: [],
+        };
+    }
+
+    if (vectorsMode === 'none' && solveBufferValues) {
+        return {
+            values: solveBuffered(module, size, (heap, base) => {
+                // the lower triangle, column-major: (row, col) at 2 (col size + row)
+                for (let row = 0; row < size; row++) {
+                    let re = matrixReal[row];
+                    let im = matrixImag[row];
+                    for (let col = 0; col <= row; col++) {
+                        let offset = base + 2 * (col * size + row);
+                        heap[offset] = re[col];
+                        heap[offset + 1] = im[col];
+                    }
+                }
+            }),
+            vectors: null,
         };
     }
 
@@ -133,4 +162,90 @@ export async function solveComplexHermitianWithEigenWasm(matrixReal, matrixImag,
         module._free(valuesPtr);
         module._free(matrixPtr);
     }
+}
+
+function solveBuffered(module, size, fill) {
+    // fill(heap, base) writes the lower triangle into the solver's matrix
+    let matrixPtr = matrixBuffer(size);
+    let valuesPtr = module._malloc(size * 8);
+    try {
+        // the heap view only now: the buffer may have grown the memory
+        fill(module.HEAPF64, matrixPtr / 8);
+        let status = solveBufferValues(size, valuesPtr);
+        if (status !== 0) {
+            throw new Error(`Eigen wasm solver failed with status ${status}`);
+        }
+        return Array.from(module.HEAPF64.subarray(valuesPtr / 8, valuesPtr / 8 + size));
+    } finally {
+        module._free(valuesPtr);
+    }
+}
+
+export async function solvePackedHermitianValues(packed, size) {
+    /*
+    the eigenvalues (ascending) of a hermitian matrix of size rows given by its lower
+    triangle, row by row: packed.re[v], packed.im[v] with v = row (row + 1) / 2 + col,
+    col <= row (packHermitian in mixingphonons.js)
+    */
+    let module = await initEigenWasmSolver();
+    if (!size) {
+        return [];
+    }
+    if (!solveBufferValues) {
+        let real = [];
+        let imag = [];
+        for (let row = 0; row < size; row++) {
+            real.push(new Float64Array(size));
+            imag.push(new Float64Array(size));
+            for (let col = 0; col <= row; col++) {
+                let v = row * (row + 1) / 2 + col;
+                real[row][col] = packed.re[v];
+                imag[row][col] = packed.im[v];
+                real[col][row] = packed.re[v];
+                imag[col][row] = -packed.im[v];
+            }
+        }
+        return (await solveComplexHermitianWithEigenWasm(real, imag, { vectors: 'none' })).values;
+    }
+    return solveBuffered(module, size, (heap, base) => {
+        let re = packed.re;
+        let im = packed.im;
+        let v = 0;
+        for (let row = 0; row < size; row++) {
+            for (let col = 0; col <= row; col++, v++) {
+                let offset = base + 2 * (col * size + row);
+                heap[offset] = re[v];
+                heap[offset + 1] = im[v];
+            }
+        }
+    });
+}
+
+function createRankUpdater(module) {
+    /*
+    sum = W W^H over the first `positive` columns of W, minus it over the others
+    (lower triangle; Eigen's rankUpdate). columns(size, count) and sum(size) give
+    the offsets of W (size x count) and of the sum (size x size) in heap(), both
+    column-major with interleaved re, im; fill W, then update(size, count, positive),
+    then read the sum. heap() again after columns() or sum(): they may grow the memory.
+    */
+    let columnsBuffer = module.cwrap('rank_columns_buffer', 'number', ['number', 'number']);
+    let sumBuffer = module.cwrap('rank_sum_buffer', 'number', ['number']);
+    let update = module.cwrap('hermitian_rank_update', 'number', ['number', 'number', 'number']);
+    return {
+        heap: () => module.HEAPF64,
+        columns: (size, count) => columnsBuffer(size, count) / 8,
+        sum: (size) => sumBuffer(size) / 8,
+        update: (size, count, positive) => {
+            let status = update(size, count, positive);
+            if (status !== 0) {
+                throw new Error(`Eigen wasm rank update failed with status ${status}`);
+            }
+        },
+    };
+}
+
+export function getRankUpdater() {
+    // the rank update of the solver module, or null until initEigenWasmSolver has run
+    return rankUpdater;
 }

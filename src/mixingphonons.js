@@ -107,7 +107,7 @@
 
 import { buildDynamicalMatrixBlocks } from './dynamicalmatrix.js';
 import { addReciprocalDipoleDipole, addGonzeRealSpaceRemainder, addGonzeDipoleDipole, reducedLatticeBasis } from './gonze.js';
-import { solveComplexHermitianWithEigenWasm } from './eigenwasm.js';
+import { initEigenWasmSolver, solveComplexHermitianWithEigenWasm } from './eigenwasm.js';
 import * as atomic_data from './atomic_data.js';
 import * as utils from './utils.js';
 import * as mat from './mat.js';
@@ -3643,8 +3643,9 @@ const LATTICE_WORLDS = {
 };
 // the doubled CsCl cell of the fcc world: rows of rocksaltLattice(2 b) in the basis b I
 const CSCL_TO_FCC = [[0, 1, 1], [1, 0, 1], [1, 1, 0]];
-// mixtures of more sites are not offered (a slider step would take too long)
-const MAX_UNION_SITES = 320;
+// mixtures of more sites are not offered (a slider step would take too long: about
+// 11 s at 456 sites with the eigenvalues on 4 cores, eigenpool.js)
+const MAX_UNION_SITES = 456;
 // above this many sites the band path is sampled more coarsely: a slider step costs
 // about (q-points) x (sites)^3 and keeps (q-points) x (sites)^2 numbers, so the
 // points per segment go as (THIN_SITES / sites)^1.5, at least 3
@@ -5276,6 +5277,72 @@ async function solveAlongPath(qpoints, build, correctionFor, options, displace, 
     let eigenvalues = qpoints.map(() => []);
     let vectors = qpoints.map(() => []);
     let weights = keepWeights ? [] : null;
+    if (options.pool && !keepVectors) {
+        // several q-points at once (eigenpool.js): each D(q) leaves as its lower
+        // triangle as soon as it is built, while the next one is being built
+        let spec = null;
+        if (weights) {
+            let natoms = groups.length;
+            let factors = new Float64Array(natoms);
+            for (let a = 0; a < natoms; a++) {
+                factors[a] = displace(1, 0, a)[0];
+            }
+            spec = { factors: factors, groups: Int32Array.from(groups), ngroups: ngroups };
+        }
+        let pending = new Set();
+        let solved = 0;
+        let failure = null;
+        let settle = async () => {
+            await Promise.race(pending);
+            if (failure) {
+                throw failure;
+            }
+        };
+        try {
+            for (let i = 0; i < indices.length; i++) {
+                let k = indices[i];
+                let matrix = k === gamma && gammaMatrix ? gammaMatrix : build(k);
+                if (k === gamma) {
+                    gammaMatrix = null;
+                }
+                if (correct) {
+                    correct(matrix, qpoints[k]);
+                }
+                let size = matrix.real.length;
+                let job = options.pool.solve(packHermitian(matrix), size, spec).then((result) => {
+                    eigenvalues[k] = result.values.map(eigenvalueToCm1);
+                    if (weights) {
+                        weights[k] = result.weights;
+                    }
+                    solved++;
+                }, (error) => {
+                    failure = failure || error;
+                });
+                matrix = null;
+                let entry = job.then(() => pending.delete(entry));
+                pending.add(entry);
+                await report(i + 1 + solved);
+                while (pending.size >= options.pool.size) {
+                    await settle();
+                    await report(i + 1 + solved);
+                }
+            }
+            while (pending.size) {
+                await settle();
+                await report(indices.length + solved);
+            }
+            if (failure) {
+                throw failure;
+            }
+        } catch (error) {
+            // a stopped step (progress throws) or a failed solve: the rest is dropped
+            if (pending.size) {
+                options.pool.abort();
+            }
+            throw error;
+        }
+        return { eigenvalues: eigenvalues, vectors: vectors, weights: weights };
+    }
     for (let i = 0; i < indices.length; i++) {
         let k = indices[i];
         let matrix = k === gamma && gammaMatrix ? gammaMatrix : build(k);
@@ -5361,6 +5428,26 @@ function progressReporter(options, total) {
 export async function computeReferenceEigenvalues(sampled, options = {}) {
     let report = progressReporter(options, sampled.qpoints.length);
     let eigenvalues = [];
+    if (options.pool) {
+        // the packed D of material 1 is sent as a copy (it is still needed)
+        let jobs = sampled.matrices1.map((matrix) => {
+            let packed = matrix.real ? packHermitian(matrix) : { re: matrix.re.slice(), im: matrix.im.slice() };
+            let size = matrix.real ? matrix.real.length : matrix.size;
+            return options.pool.solve(packed, size).then((result) => result.values.map(eigenvalueToCm1));
+        });
+        let done = 0;
+        try {
+            for (let k = 0; k < jobs.length; k++) {
+                eigenvalues.push(await jobs[k]);
+                await report(++done);
+            }
+        } catch (error) {
+            options.pool.abort();
+            jobs.forEach((job) => job.catch(() => null));
+            throw error;
+        }
+        return eigenvalues;
+    }
     for (let k = 0; k < sampled.qpoints.length; k++) {
         eigenvalues.push((await diagonalize(fullMatrix(sampled.matrices1[k]), 'none')).frequencies);
         await report(k + 1);
@@ -5929,6 +6016,8 @@ export async function computeMixedPhonon(sampled, x, massFraction = x, options =
     out), none (false: the bands of the page, with mode_weights), or those of one
     q index only. options.weights: false, no mode_weights (the eigenvalues alone).
     */
+    // the solver module also sums the dipole-dipole term (gonze.js getRankUpdater)
+    await initEigenWasmSolver();
     if (sampled.union) {
         return computeUnionMixedPhonon(sampled, x, massFraction, options);
     }

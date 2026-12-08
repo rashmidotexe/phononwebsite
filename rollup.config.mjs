@@ -63,6 +63,17 @@ export default [
         plugins,
     },
     {
+        input: 'src/eigenworker.js',
+        output: [
+            {
+                format: 'es',
+                file: 'build/eigenworker.js',
+                sourcemap: true,
+            }
+        ],
+        plugins,
+    },
+    {
         input: 'src/alloymain.js',
         output: [
             {

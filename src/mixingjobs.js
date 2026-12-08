@@ -13,6 +13,7 @@ weights sent as flat typed arrays (transferred, not copied). The displacements o
 a q-point are computed when the page shows it (vectors()): those of every q-point
 would take most of the memory of a large cell.
 */
+import { initEigenWasmSolver } from './eigenwasm.js';
 import {
     buildMixingEndpoint,
     sampleMixingPair,
@@ -67,6 +68,11 @@ export function samplePair(raws, entries, dielectrics, coupling = null) {
     return sampled;
 }
 
+export function matrixRows(sampled) {
+    // the size of D(q) of a sampled pair (its largest: every site of a common cell)
+    return 3 * (sampled.union ? sampled.union.map1.length : sampled.endpoint1.siteTypes.length);
+}
+
 export async function preparePair(raws, entries, dielectrics, options = {}, onProgress = null) {
     /*
     the sampled pair, its summary and the bands drawn as the reference.
@@ -75,12 +81,17 @@ export async function preparePair(raws, entries, dielectrics, options = {}, onPr
     force constants unchanged, so that the change shows against it (scaled with
     the rest, it would rescale the frequency axis and hide it). options.single:
     material 1 alone, given as both materials and shown at x = 0.
+    options.poolFor(rows): an eigenvalue pool (eigenpool.js) for matrices of that
+    size, or null.
     */
     let coupling = options.coupling && options.coupling.factor !== 1 ? options.coupling : null;
+    // the solver module sums the dipole-dipole term of the sampling too (gonze.js)
+    await initEigenWasmSolver();
     let sampled = samplePair(raws, entries, dielectrics, coupling);
     let referencePair = coupling ? samplePair(raws, entries, dielectrics, null) : sampled;
     let reference = await computeReferenceEigenvalues(referencePair, {
         progress: (done, total) => onProgress && onProgress(done, total),
+        pool: options.poolFor ? options.poolFor(matrixRows(referencePair)) : null,
     });
     if (sampled.recomputeNac) {
         // a mixture then starts from the short-range parts (and rebuilds the

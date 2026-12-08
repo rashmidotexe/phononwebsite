@@ -34,9 +34,10 @@ build() {
     -sSINGLE_FILE=1 \
     -sWASM_ASYNC_COMPILATION=0 \
     -sALLOW_MEMORY_GROWTH=1 \
+    -sSTACK_SIZE=2097152 \
     -sENVIRONMENT=web,node \
-    -sEXPORTED_FUNCTIONS=_solve_hermitian_eigen,_solve_hermitian_eigenvalues,_malloc,_free \
-    -sEXPORTED_RUNTIME_METHODS=cwrap,getValue,setValue \
+    -sEXPORTED_FUNCTIONS=_solve_hermitian_eigen,_solve_hermitian_eigenvalues,_matrix_buffer,_solve_buffer_eigenvalues,_rank_columns_buffer,_rank_sum_buffer,_hermitian_rank_update,_malloc,_free \
+    -sEXPORTED_RUNTIME_METHODS=cwrap,getValue,setValue,HEAPF64 \
     -o "$output"
 }
 

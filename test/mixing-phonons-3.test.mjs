@@ -362,20 +362,23 @@ describe('close-packed structures on one grid (wurtzite, zinc blende, rocksalt, 
 
     it('caps the size of the common cell', () => {
         // zinc blende (3 layers) with Zn2Mo3O8 (4 layers, 2 x 2): 12 layers, 156 sites;
-        // chalcopyrite doubles that, 312, still within the limit of 320
+        // chalcopyrite doubles that, 312, within the limit of 456
         assert.equal(getWorldMixing('zincblende', 'zmo').world, 'hex');
         assert.equal(getWorldMixing('chalcopyrite', 'zmo').options[0].det, 1152);
         assert.equal(getWorldMixing('wurtzite', 'zmo').world, 'hex');
         // ordered wurtzite AgInS2 with RbBiF4 (ordered fluorite): 208 sites, and with
-        // NaNbO3 (Pbcm perovskite) 280, within the limit of 320; CaSnO3 (Pnma
-        // perovskite) with Li2PdF6 (ordered rutile) 342, beyond it
+        // NaNbO3 (Pbcm perovskite) 280; CaSnO3 (Pnma perovskite) with Li2PdF6
+        // (ordered rutile) 342; PbHfO3 (Pbam perovskite) with MoTe2 (2H) 456, all
+        // within the limit; AgInS2 with Li2SnO3 (C2/c, 24 atoms) 528, beyond it
         let plan = getWorldMixing('wurtzite-ABX2', 'fluorite-ABX4-Fd3m');
         assert.equal(plan.world, 'hex');
         assert.equal(plan.options[0].det, 576);
         plan = getWorldMixing('wurtzite-ABX2', 'perovskite-Pbcm');
         assert.equal(plan.world, 'hex');
         assert.equal(plan.options[0].det, 1152);
-        assert.equal(getWorldMixing('perovskite-Pnma', 'rutile-AB2X6'), null);
+        assert.equal(getWorldMixing('perovskite-Pnma', 'rutile-AB2X6').options[0].det, 1728);
+        assert.equal(getWorldMixing('perovskite-Pbam', 'tmd-2H').options[0].det, 2304);
+        assert.equal(getWorldMixing('wurtzite-ABX2', 'rocksalt-A2BX3-C2c24'), null);
     });
 });
 

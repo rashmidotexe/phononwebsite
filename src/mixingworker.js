@@ -14,10 +14,33 @@ with { type: 'progress', done, total } along the way, { type: 'error', message }
 on failure and { type: 'cancelled' } for a step that was stopped. A long step
 pauses about every 0.1 s, so that a cancel (or a newer step) is read in time.
 */
+import { EigenPool } from './eigenpool.js';
 import { computeMixedPhonon } from './mixingphonons.js';
-import { MixingCancelled, packMixedData, packModes, preparePair } from './mixingjobs.js';
+import { MixingCancelled, matrixRows, packMixedData, packModes, preparePair } from './mixingjobs.js';
 
 const PAUSE_MS = 100;
+// the eigenvalues of a large cell on several cores (eigenpool.js): at most this
+// many workers, and one core left for the page
+const POOL_WORKERS = 4;
+// below this many rows of D a solve takes a few ms: no pool
+const POOL_MIN_ROWS = 300;
+
+let pool = null;
+
+function poolFor(rows) {
+    if (rows < POOL_MIN_ROWS || typeof Worker === 'undefined') {
+        return null;
+    }
+    let cores = (self.navigator && self.navigator.hardwareConcurrency) || 2;
+    let count = Math.max(1, Math.min(POOL_WORKERS, cores - 1));
+    if (count < 2) {
+        return null;
+    }
+    if (!pool) {
+        pool = new EigenPool(count, new URL('./eigenworker.js', import.meta.url));
+    }
+    return pool;
+}
 
 let sampled = null;
 // the pair is set before any step runs
@@ -58,7 +81,13 @@ function fail(id, error) {
 
 async function setPair(message) {
     sampled = null;
-    let pair = await preparePair(message.raws, message.entries, message.dielectrics, message.options || {},
+    // the workers of the last pair hold memory sized for its matrices
+    if (pool) {
+        pool.terminate();
+        pool = null;
+    }
+    let options = Object.assign({}, message.options || {}, { poolFor: poolFor });
+    let pair = await preparePair(message.raws, message.entries, message.dielectrics, options,
         progressFor(message.id, false));
     sampled = pair.sampled;
     self.postMessage({ id: message.id, type: 'pair', result: { summary: pair.summary, reference: pair.reference } });
@@ -72,8 +101,9 @@ async function mix(message) {
     if (!sampled) {
         throw new Error('No pair of materials to mix');
     }
+    let rows = matrixRows(sampled);
     let data = await computeMixedPhonon(sampled, message.x, message.massFraction,
-        { vectors: false, weights: message.weights !== false, progress: progressFor(message.id, true) });
+        { vectors: false, weights: message.weights !== false, progress: progressFor(message.id, true), pool: poolFor(rows) });
     let packed = packMixedData(data);
     self.postMessage({ id: message.id, type: 'mix', packed: packed },
         [packed.eigenvalues.buffer, packed.vectors.buffer, packed.weights.buffer]);

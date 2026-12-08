@@ -1,3 +1,5 @@
+import { getRankUpdater } from './eigenwasm.js';
+
 function determinant3x3(matrix) {
     return matrix[0][0] * (matrix[1][1] * matrix[2][2] - matrix[1][2] * matrix[2][1])
         - matrix[0][1] * (matrix[1][0] * matrix[2][2] - matrix[1][2] * matrix[2][0])
@@ -735,6 +737,102 @@ function getReciprocalCache(payload) {
     return nac._reciprocal;
 }
 
+function reciprocalTerm(k, qDirectionCart, dielectric, tolerance, l2) {
+    // p of the term at k = G + q: { p, direction } (direction: k = 0, the q
+    // direction instead), or null for a term left out
+    if (Math.sqrt(k[0] * k[0] + k[1] * k[1] + k[2] * k[2]) < tolerance) {
+        if (!qDirectionCart) {
+            return null;
+        }
+        let part = getDielectricPart(qDirectionCart, dielectric);
+        if (!(Math.abs(part) > 1e-16)) {
+            return null;
+        }
+        return { p: 1 / part, direction: true };
+    }
+    let part = getDielectricPart(k, dielectric);
+    if (!(Math.abs(part) > 1e-16)) {
+        return null;
+    }
+    let p = Math.exp(-part / l2) / part;
+    return p === 0 ? null : { p: p, direction: false };
+}
+
+function addZoneByRankUpdate(ranks, payload, zone, qCart, zq, zd, qDirectionCart, sumRe, sumIm, weight) {
+    /*
+    the sum over G at one representative q0 of addReciprocalDipoleDipole, as
+    sum_G sign u_G u_G^H with the columns sqrt|p| u_G (those with p > 0 first),
+    added with the gauge phase of the representative and its weight to the blocks
+    i <= j of sumRe, sumIm
+    */
+    let nac = payload.nac;
+    let natoms = payload.masses.length;
+    let size = 3 * natoms;
+    let gList = nac.g_list;
+    let { zg, phase } = getReciprocalCache(payload);
+    let tolerance = nac.q_direction_tolerance || 1e-5;
+    let l2 = 4 * nac.lambda * nac.lambda;
+    let terms = [];
+    for (let g = 0; g < gList.length; g++) {
+        let G = gList[g];
+        let term = reciprocalTerm([G[0] + qCart[0], G[1] + qCart[1], G[2] + qCart[2]], qDirectionCart,
+            nac.dielectric, tolerance, l2);
+        if (term) {
+            term.g = g;
+            terms.push(term);
+        }
+    }
+    if (!terms.length) {
+        return;
+    }
+    // the positive terms first, each part in the order of the G list
+    let positive = terms.filter((term) => term.p > 0);
+    let ordered = positive.concat(terms.filter((term) => !(term.p > 0)));
+    let columns = ranks.columns(size, ordered.length);
+    let sum = ranks.sum(size);
+    let heap = ranks.heap();
+    ordered.forEach((term, column) => {
+        let g = term.g;
+        let sqrtP = Math.sqrt(Math.abs(term.p));
+        let base = columns + 2 * column * size;
+        for (let i = 0; i < natoms; i++) {
+            let c = phase[(g * natoms + i) * 2] * sqrtP;
+            let s = phase[(g * natoms + i) * 2 + 1] * sqrtP;
+            for (let a = 0; a < 3; a++) {
+                let v = term.direction ? zd[i * 3 + a] : zg[(g * natoms + i) * 3 + a] + zq[i * 3 + a];
+                heap[base + 2 * (i * 3 + a)] = v * c;
+                heap[base + 2 * (i * 3 + a) + 1] = v * s;
+            }
+        }
+    });
+    ranks.update(size, ordered.length, positive.length);
+    heap = ranks.heap();
+    for (let i = 0; i < natoms; i++) {
+        for (let j = i; j < natoms; j++) {
+            let [c, sn] = zone.shift && i !== j ? shiftPhase(zone.shift, nac.positions_car, i, j) : [1, 0];
+            for (let a = 0; a < 3; a++) {
+                let x = 3 * i + a;
+                for (let b = 0; b < 3; b++) {
+                    let y = 3 * j + b;
+                    // the term x y is u_x conj(u_y): the conjugate of the lower entry (y, x)
+                    let re;
+                    let im;
+                    if (y >= x) {
+                        re = heap[sum + 2 * (x * size + y)];
+                        im = -heap[sum + 2 * (x * size + y) + 1];
+                    } else {
+                        re = heap[sum + 2 * (y * size + x)];
+                        im = heap[sum + 2 * (y * size + x) + 1];
+                    }
+                    let index = x * size + y;
+                    sumRe[index] += weight * (re * c - im * sn);
+                    sumIm[index] += weight * (re * sn + im * c);
+                }
+            }
+        }
+    }
+}
+
 export function addReciprocalDipoleDipole(payload, qpoint, qDirection, matrix, factor) {
     // factor x getGonzeReciprocalCorrection(payload, qpoint, qDirection), added to matrix
     let nac = payload.nac;
@@ -765,8 +863,11 @@ export function addReciprocalDipoleDipole(payload, qpoint, qDirection, matrix, f
     // averaged over the representatives
     let sumRe = new Float64Array(size * size);
     let sumIm = new Float64Array(size * size);
-    let accRe = new Float64Array(size * size);
-    let accIm = new Float64Array(size * size);
+    // the sum over G as one rank update in WebAssembly (Eigen) where the solver
+    // module is loaded; the same sum term by term otherwise
+    let ranks = getRankUpdater();
+    let accRe = ranks ? null : new Float64Array(size * size);
+    let accIm = ranks ? null : new Float64Array(size * size);
     let zq = new Float64Array(natoms * 3);
     let uRe = new Float64Array(size);
     let uIm = new Float64Array(size);
@@ -778,6 +879,10 @@ export function addReciprocalDipoleDipole(payload, qpoint, qDirection, matrix, f
             for (let a = 0; a < 3; a++) {
                 zq[i * 3 + a] = Z[0][a] * qCart[0] + Z[1][a] * qCart[1] + Z[2][a] * qCart[2];
             }
+        }
+        if (ranks) {
+            addZoneByRankUpdate(ranks, payload, zone, qCart, zq, zd, qDirectionCart, sumRe, sumIm, 1 / zones.length);
+            continue;
         }
         accRe.fill(0);
         accIm.fill(0);
