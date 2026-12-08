@@ -2,6 +2,7 @@ import { MaterialsProjectDB } from './mpdb.js';
 import { LocalPhononDB } from './localphonondb.js';
 import { PhononJson } from './phononjson.js';
 import { PhononHighcharts } from './phononhighcharts.js';
+import { weightShadeBuckets } from './weightbuckets.js';
 import { PhononWebpage } from './phononwebpage.js';
 import {
     getParentFamily,
@@ -57,40 +58,67 @@ export class MixingHighcharts extends PhononHighcharts {
         /*
         one series per band, its path segments separated by gaps, instead of one per
         band and segment: a common cell of 156 sites has 468 bands on 7 segments,
-        and Highcharts takes seconds to draw thousands of series. With the mode
-        weights on, the bands are drawn as on the phonon page.
+        and Highcharts takes seconds to draw thousands of series. The mode-weight
+        shading, which the phonon page draws as one series per band and q-interval,
+        is drawn as one series per shade (weightShadeBuckets).
         */
-        if (this.showModeWeights) {
-            super.getGraph(phonon);
-        } else {
-            this.highcharts = [];
-            let eival = phonon.eigenvalues;
-            let dists = phonon.distances;
-            let markerRadius = dists.length === 1 ? 5 : 1;
-            let segments = [];
-            phonon.line_breaks.forEach(([start, end]) => {
-                segments.push(...this.getPlotSegments(phonon, start, end));
+        this.highcharts = [];
+        let eival = phonon.eigenvalues;
+        let dists = phonon.distances;
+        let markerRadius = dists.length === 1 ? 5 : 1;
+        let segments = [];
+        phonon.line_breaks.forEach(([start, end]) => {
+            segments.push(...this.getPlotSegments(phonon, start, end));
+        });
+        let weighted = this.showModeWeights;
+        if (weighted) {
+            this.ensureAtomTypeWeights(phonon);
+        }
+        for (let n = 0; n < eival[0].length; n++) {
+            let data = [];
+            segments.forEach(([start, end]) => {
+                if (data.length) {
+                    data.push({ x: data[data.length - 1].x, y: null });
+                }
+                for (let k = start; k < end; k++) {
+                    data.push({ x: dists[k], y: eival[k][n], kIndex: k });
+                }
             });
-            for (let n = 0; n < eival[0].length; n++) {
-                let data = [];
-                segments.forEach(([start, end]) => {
-                    if (data.length) {
-                        data.push({ x: data[data.length - 1].x, y: null });
-                    }
-                    for (let k = start; k < end; k++) {
-                        data.push({ x: dists[k], y: eival[k][n], kIndex: k });
-                    }
-                });
+            this.highcharts.push({
+                name: n + "",
+                bandIndex: n,
+                color: weighted ? '#94a3b8' : '#0066FF',
+                lineWidth: weighted ? 0.8 : 2,
+                zIndex: 5,
+                showInLegend: false,
+                marker: { radius: markerRadius, symbol: "circle" },
+                turboThreshold: 0,
+                data: data
+            });
+        }
+
+        if (weighted) {
+            this.weightSegments = segments;
+            this.highcharts.push(...this.getWeightSeries(phonon));
+            for (let i = 0; i < this.atomTypeLegend.length; i++) {
+                let atomType = this.atomTypeLegend[i];
                 this.highcharts.push({
-                    name: n + "",
-                    bandIndex: n,
-                    color: '#0066FF',
-                    lineWidth: 2,
-                    zIndex: 5,
-                    showInLegend: false,
-                    marker: { radius: markerRadius, symbol: "circle" },
-                    turboThreshold: 0,
-                    data: data
+                    id: 'legend-' + atomType.atomNumber,
+                    name: atomType.label,
+                    atomNumber: atomType.atomNumber,
+                    isLegendSeries: true,
+                    color: atomType.color,
+                    data: [],
+                    enableMouseTracking: false,
+                    showInLegend: true,
+                    lineWidth: 8,
+                    marker: { enabled: false },
+                    states: { inactive: { opacity: 1 } },
+                    events: {
+                        legendItemClick: function() {
+                            return this.chart.userOptions.__phononHighcharts.handleLegendToggle(atomType.atomNumber);
+                        }
+                    }
                 });
             }
         }
@@ -100,7 +128,6 @@ export class MixingHighcharts extends PhononHighcharts {
             return;
         }
 
-        let dists = phonon.distances;
         let nbands = reference[0].length;
         for (let n = 0; n < nbands; n++) {
             let data = [];
@@ -127,6 +154,77 @@ export class MixingHighcharts extends PhononHighcharts {
                 data: data
             });
         }
+    }
+
+    getWeightShadeKey() {
+        let visible = this.getVisibleAtomTypeIndices();
+        return visible.map((t) => this.atomTypeLegend[t].atomNumber + ':' + this.getAtomTypeColor(t)).join(',');
+    }
+
+    getAtomTypeColor(t) {
+        return this.getAtomColorHex ? Number(this.getAtomColorHex(this.atomTypeLegend[t].atomNumber)) : 0x0066ff;
+    }
+
+    getWeightSeries(phonon) {
+        /*
+        the mode-weight shading of the bands, one scatter series (drawn as lines, no
+        sorting in x needed) per shade
+        */
+        let cache = this.ensureAtomTypeWeights(phonon);
+        this.weightShadeKey = this.getWeightShadeKey();
+        let segments = this.weightSegments || [];
+        let buckets = weightShadeBuckets({
+            eigenvalues: phonon.eigenvalues,
+            distances: phonon.distances,
+            segments: segments,
+            weights: cache.weights,
+            visible: this.getVisibleAtomTypeIndices(),
+            colors: this.atomTypeLegend.map((entry, t) => this.getAtomTypeColor(t)),
+            lineWidthMin: this.weightLineWidthMin,
+            lineWidthScale: this.weightLineWidthScale,
+        });
+        return buckets.map((bucket) => ({
+            type: 'scatter',
+            name: 'weights',
+            isWeightSeries: true,
+            color: bucket.color,
+            lineWidth: bucket.lineWidth,
+            zIndex: 3,
+            enableMouseTracking: false,
+            showInLegend: false,
+            states: { inactive: { opacity: 1 }, hover: { enabled: false } },
+            marker: { enabled: false },
+            turboThreshold: 0,
+            data: bucket.data
+        }));
+    }
+
+    rebuildWeightSeries() {
+        /*
+        the shades depend on the atom types shown and their colours: the shading
+        series are drawn again when those change
+        */
+        if (!this.chart || !this.phonon || !this.showModeWeights) {
+            return;
+        }
+        if (this.weightShadeKey === this.getWeightShadeKey()) {
+            return;
+        }
+        this.chart.series
+            .filter((series) => series.options.isWeightSeries)
+            .forEach((series) => series.remove(false));
+        this.getWeightSeries(this.phonon).forEach((options) => {
+            this.chart.addSeries(options, false);
+        });
+        this.chart.redraw(false);
+    }
+
+    updateWeightedSeriesStyles() {
+        this.rebuildWeightSeries();
+    }
+
+    refreshWeightedSeriesColors() {
+        this.rebuildWeightSeries();
     }
 }
 
