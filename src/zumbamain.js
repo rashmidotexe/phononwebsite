@@ -48,6 +48,7 @@ import { VibCrystal, PhononHighcharts, PhononWebpage } from './phononwebsite.js'
 import { ResonanceView } from './zumbaresonance.js';
 import { installResonanceTab } from './zumbaresonancetab.js';
 import { installDispersionSymmetry } from './zumbadispersionsymmetry.js';
+import { installOrientedView } from './zumbaorientedview.js';
 
 function makeFilename(pol, ei, es) {
     return `zumbadb/ZMO_pol_${pol}_ei_${ei}_es_${es}.json`;
@@ -552,6 +553,37 @@ const dispersionSymmetry = installDispersionSymmetry({
         if (area) area.classList.toggle('symmetry-active', on);
         dispersionSymmetry.setVisible(on);
         if (changed && d.chart) requestAnimationFrame(() => d.chart && d.chart.reflow());
+    };
+}
+
+// Oriented view: polarized Raman spectra for any light direction, computed
+// from the Gamma-point force constants, Born charges and Raman tensor.
+const orientedView = installOrientedView({
+    page: p, viewer: v,
+    container: document.getElementById('oriented-view'),
+    dataUrl: 'zumbadb/ZMO_oriented.json',
+    loadSymmetry: () => loadDispersion().then((disp) => disp && disp.symmetry),
+});
+{
+    const setPlotViewBelow = p.setPlotView.bind(p);
+    p.setPlotView = function (view) {
+        const oriented = view === 'oriented';
+        if (oriented) p.activePlotView = 'oriented';
+        setPlotViewBelow(view);
+        const show = (id, visible, display = '') => {
+            const el = document.getElementById(id);
+            if (el) el.style.display = visible ? display : 'none';
+        };
+        show('oriented-view', oriented, 'block');
+        if (!oriented) { orientedView.deactivate(); return; }
+        show('highcharts', false);
+        show('raman-spectrum', false);
+        show('panel1', false);
+        show('panel2', false);
+        document.querySelectorAll('#plot-view-controls [data-plot-view]').forEach((button) => {
+            button.setAttribute('aria-selected', String(button.dataset.plotView === 'oriented'));
+        });
+        orientedView.activate();
     };
 }
 

@@ -1,0 +1,49 @@
+/* "Oriented" plot view of the ZMO page (zumbaorientedview.js) */
+#oriented-view {
+    position: absolute;
+    inset: 0;
+    overflow-y: auto;
+    background: #fff;
+    font-size: 12px;
+    color: #1f2937;
+}
+#oriented-view .ori-wrap { padding: 4px 10px 16px 4px; }
+#oriented-view .ori-lede { margin: 0 0 6px 0; color: #4b5563; }
+#oriented-view .ori-top { display: flex; gap: 12px; align-items: flex-start; flex-wrap: wrap; }
+#oriented-view .ori-controls { flex: 1 1 320px; min-width: 0; }
+#oriented-view .ori-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin: 3px 0; }
+#oriented-view .ori-k { color: #4b5563; }
+#oriented-view .ori-presets { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+#oriented-view button {
+    font-size: 12px; padding: 2px 8px; border: 1px solid #c7d0db; border-radius: 3px;
+    background: #fff; cursor: pointer;
+}
+#oriented-view button:hover { background: #eef2f7; }
+#oriented-view button[aria-pressed="true"] { background: #2c3e50; border-color: #2c3e50; color: #fff; }
+#oriented-view .ori-ang label { flex: 0 0 15.5em; color: #374151; }
+#oriented-view .ori-ang input[type="range"] { flex: 1 1 120px; min-width: 80px; }
+#oriented-view .ori-num { width: 4.5em; }
+#oriented-view .ori-sketch { margin: 0; text-align: center; color: #4b5563; font-size: 11px; }
+#oriented-view .ori-sketch canvas { border: 1px solid #e3e7ec; border-radius: 4px; cursor: grab; touch-action: none; }
+#oriented-view .ori-glab { margin: 10px 0 0 0; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+#oriented-view .ori-porto { font-family: monospace; color: #2c3e50; }
+#oriented-view .ori-status { color: #6b7280; font-style: italic; }
+#oriented-view .ori-chart { height: 220px; }
+#oriented-view .ori-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin: 8px 0 4px 0; }
+#oriented-view .ori-legend i, #oriented-view .ori-dot {
+    display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px;
+}
+#oriented-view .ori-pick { margin: 4px 0 6px 0; min-height: 1.2em; }
+#oriented-view details { margin-top: 6px; }
+#oriented-view summary { cursor: pointer; color: #2c3e50; }
+#oriented-view details p { line-height: 1.45; margin: 4px 0; }
+#oriented-view .ori-tablewrap { max-height: 260px; overflow-y: auto; margin-top: 4px; }
+#oriented-view .ori-table { border-collapse: collapse; width: auto; }
+#oriented-view .ori-table th, #oriented-view .ori-table td {
+    border-bottom: 1px solid #eef0f3; padding: 2px 8px; text-align: right; white-space: nowrap;
+}
+#oriented-view .ori-table th { position: sticky; top: 0; background: #f6f8fa; }
+#oriented-view .ori-table td:nth-child(2), #oriented-view .ori-table td:nth-child(3) { text-align: left; }
+#oriented-view .ori-table tbody tr { cursor: pointer; }
+#oriented-view .ori-table tbody tr:hover { background: #f3f6fa; }
+#oriented-view .ori-table tr.ori-sel { background: #fff4d6; }
