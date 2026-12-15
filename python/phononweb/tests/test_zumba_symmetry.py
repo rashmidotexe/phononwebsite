@@ -177,3 +177,16 @@ def test_matches_independent_reference_spectrum_shape(tmp_path):
         / ref_xzzx[np.argmin(np.abs(ref_freq - w2))]
     )
     assert abs(mine_ratio - ref_ratio) / ref_ratio < 0.05
+
+
+def test_displacement_files_give_the_same_raman_tensors_as_eigenvectors():
+    # dynmat .modes files hold normalized displacements u/|u|, .eig files
+    # eigenvectors e; both must give u = e/sqrt(m)
+    from phononweb.scripts.generate_zumba_jsons import parse_dyn_for_raman, physical_displacements
+
+    masses, _ = parse_dyn_for_raman(str(FIXTURE_DIR / "zmo.dyn"))
+    _, e = parse_modes_for_eigvecs(str(FIXTURE_DIR / "zmo_x.eig"), len(masses))
+    u = e / np.sqrt(masses)[None, :, None]
+    d = u / np.linalg.norm(u.reshape(len(u), -1), axis=1)[:, None, None]
+    assert np.allclose(physical_displacements(e, masses), u)
+    assert np.allclose(physical_displacements(d, masses), u)

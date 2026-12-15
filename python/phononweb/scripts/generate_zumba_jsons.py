@@ -20,7 +20,7 @@ Two things this fixes relative to the first version of this script:
 
 Usage:
     python3 generate_zumba_jsons.py --base zmo.json --dyn zmo.dyn \
-        --modes-0 zmo_0.eig --modes-x zmo_x.eig --modes-y zmo_y.eig --modes-z zmo_z.eig \
+        --modes-0 zmo_0.modes --modes-x zmo_x.modes --modes-y zmo_y.modes --modes-z zmo_z.modes \
         --out-dir zumbadb
 """
 
@@ -118,6 +118,30 @@ def parse_modes_for_eigvecs(fname, nat):
     return np.array(freqs), np.array(eigvecs)
 
 
+def physical_displacements(vectors, masses):
+    """
+    Displacements u = e/sqrt(m) of the modes, e orthonormal, from the vectors
+    of a .eig/.modes file (nmodes, natoms, 3).
+
+    matdyn/dynmat write either eigenvectors e of the dynamical matrix
+    (orthonormal) or normalized displacement patterns d = u/|u| (orthogonal
+    only in the mass metric). The two are told apart by which metric makes
+    the set orthogonal; for d, u = d/sqrt(sum m|d|^2).
+    """
+    v = vectors.reshape(len(vectors), -1)
+    m = np.repeat(masses, 3)
+
+    def off_diagonal(g):
+        n = np.sqrt(np.abs(np.diag(g)))
+        g = np.abs(g) / np.outer(n, n)
+        return np.max(g - np.diag(np.diag(g)))
+
+    if off_diagonal((v * m) @ v.conj().T) < off_diagonal(v @ v.conj().T):
+        norm = np.sqrt(np.sum(m * np.abs(v) ** 2, axis=1))
+        return vectors / norm[:, None, None]
+    return vectors / np.sqrt(masses)[np.newaxis, :, np.newaxis]
+
+
 def stokes_factor(freqs_cm1, temperature_k):
     f = np.asarray(freqs_cm1, dtype=float) * 1e2 * c
     factor = np.zeros_like(f)
@@ -157,7 +181,6 @@ def generate(base_json, dyn_file, modes_files, out_dir, temperature_k=300.0):
 
     masses, raman_tens = parse_dyn_for_raman(dyn_file)
     nat = len(masses)
-    sqrt_m = np.sqrt(masses)
 
     os.makedirs(out_dir, exist_ok=True)
     written = []
@@ -174,7 +197,7 @@ def generate(base_json, dyn_file, modes_files, out_dir, temperature_k=300.0):
                 file=sys.stderr,
             )
 
-        mw_evec = eigvecs / sqrt_m[np.newaxis, :, np.newaxis]
+        mw_evec = physical_displacements(eigvecs, masses)
         R_modes = np.einsum("sabg,nsa->nbg", raman_tens, mw_evec)
         sym_labels = classify_modes(R_modes, freqs)
         vectors_json = eigvecs_to_json(eigvecs)
