@@ -1,15 +1,12 @@
 /*
  * zumbamain.js  —  entry point for zumba.html
  *
- * Porto notation dropdowns for 2 geometries.
- * Geometry 1: drives lattice animation + primary Raman spectrum + mode table.
- * Geometry 2: Raman overlay (orange dashed), togglable.
- *
- * Symmetry labels are read from JSON field mode_symmetry[] (injected by
- * generate_zumba_jsons.py via frequency-matching), so LO-TO reordering
- * is handled correctly per pol direction — no hardcoded position array.
- *
- * Constraint: pol direction cannot equal ei or es (enforced in UI).
+ * Two scattering geometries of any orientation (zumbageometry.js): the
+ * light direction (theta, phi) and the two polarization angles are set with
+ * sliders, and the modes are computed for q along the light, so polar modes
+ * are TO, LO or mixed. Geometry 1 drives the lattice animation, the Raman
+ * spectrum and the mode table; geometry 2 is the orange dashed overlay.
+ * Symmetry labels come from projecting each mode on the C6v irreps.
  *
  * Resonance tab: exciton-phonon resonant Raman vs excitation energy
  * (zumbaresonance.js), with its own Porto dropdown in place of the
@@ -48,13 +45,13 @@ import { VibCrystal, PhononHighcharts, PhononWebpage } from './phononwebsite.js'
 import { ResonanceView } from './zumbaresonance.js';
 import { installResonanceTab } from './zumbaresonancetab.js';
 import { installDispersionSymmetry } from './zumbadispersionsymmetry.js';
-import { installOrientedView } from './zumbaorientedview.js';
+import {
+    GeometryModel, installGeometryControls, installSketch, createRamanExtras,
+    describeGeometry, anglesFor, geometryVectors, characterText,
+} from './zumbageometry.js';
 
 function makeFilename(pol, ei, es) {
     return `zumbadb/ZMO_pol_${pol}_ei_${ei}_es_${es}.json`;
-}
-function portoLabel(pol, ei, es) {
-    return `${pol}(${ei},${es})${pol}`;
 }
 
 // The full-path dispersion (matdyn) is one file shared by the 27 geometries;
@@ -89,86 +86,15 @@ function withDispersion(geom, disp) {
     };
 }
 
-const PORTO_RULES = {
-    'z(x,x)z': new Set(['A_1', 'E_2']),
-    'z(y,y)z': new Set(['A_1', 'E_2']),
-    'z(x,y)z': new Set(['E_2']),
-    'z(y,x)z': new Set(['E_2']),
-    'z(x,z)z': new Set([]),
-    'z(z,x)z': new Set([]),
-    'z(y,z)z': new Set([]),
-    'z(z,y)z': new Set([]),
-    'z(z,z)z': new Set([]),
-    'x(y,y)x': new Set(['A_1', 'E_2']),
-    'x(z,z)x': new Set(['A_1']),
-    'x(y,z)x': new Set(['E_1']),
-    'x(z,y)x': new Set(['E_1']),
-    'x(x,x)x': new Set([]),
-    'x(x,y)x': new Set([]),
-    'x(y,x)x': new Set([]),
-    'x(x,z)x': new Set([]),
-    'x(z,x)x': new Set([]),
-    'y(x,x)y': new Set(['A_1', 'E_2']),
-    'y(z,z)y': new Set(['A_1']),
-    'y(x,z)y': new Set(['E_1']),
-    'y(z,x)y': new Set(['E_1']),
-    'y(y,y)y': new Set([]),
-    'y(x,y)y': new Set([]),
-    'y(y,x)y': new Set([]),
-    'y(y,z)y': new Set([]),
-    'y(z,y)y': new Set([]),
-};
-
-function getActiveSymmetries(pol, ei, es) {
-    return PORTO_RULES[`${pol}(${ei},${es})${pol}`] || new Set([]);
-}
-
 function getModeSymmetry() {
-    if (g1Symmetries.length > 0) return g1Symmetries;
-    if (p.phonon && p.phonon.mode_symmetry) return p.phonon.mode_symmetry;
-    return [];
+    return g1Result ? g1Result.labels : [];
 }
+const isActive = (n) => !!(g1Result && g1Result.active[n]);
 
 function formatSymLabel(sym) {
     if (!sym || sym === '?') return '?';
     if (sym.toLowerCase() === 'dark') return 'Silent';
     return sym.replace(/_(\w+)/, '<sub>$1</sub>');
-}
-
-function enforcePolConstraint(prefix) {
-    const polSel = document.getElementById(`${prefix}-pol`);
-    const eiSel  = document.getElementById(`${prefix}-ei`);
-    const esSel  = document.getElementById(`${prefix}-es`);
-    if (!polSel || !eiSel || !esSel) return;
-
-    const pol = polSel.value;
-    const ei  = eiSel.value;
-    const es  = esSel.value;
-
-    Array.from(eiSel.options).forEach(opt => {
-        opt.disabled = (opt.value === pol);
-    });
-    Array.from(esSel.options).forEach(opt => {
-        opt.disabled = (opt.value === pol);
-    });
-    Array.from(polSel.options).forEach(opt => {
-        opt.disabled = (opt.value === ei || opt.value === es);
-    });
-
-    let changed = false;
-    if (eiSel.value === pol) {
-        const valid = Array.from(eiSel.options).find(o => !o.disabled);
-        if (valid) { eiSel.value = valid.value; changed = true; }
-    }
-    if (esSel.value === pol) {
-        const valid = Array.from(esSel.options).find(o => !o.disabled);
-        if (valid) { esSel.value = valid.value; changed = true; }
-    }
-    if (polSel.value === eiSel.value || polSel.value === esSel.value) {
-        const valid = Array.from(polSel.options).find(o => !o.disabled);
-        if (valid) { polSel.value = valid.value; changed = true; }
-    }
-    return changed;
 }
 
 const v = new VibCrystal($('#vibcrystal'));
@@ -225,9 +151,12 @@ let comparisonPhonon = null;
 let comparisonLabel  = null;
 let showGeometry2    = true;
 
-let _g1pol = 'x', _g1ei = 'y', _g1es = 'y';
-let g1Symmetries = [];
-let g1LoadToken = 0;
+// the two geometries (angles in degrees) and their computed modes
+const g1 = anglesFor('x', 'y', 'y');
+const g2 = anglesFor('x', 'z', 'z');
+let g1Result = null, g2Result = null;
+let env = null;          // {model, disp, template} once loaded
+let extras = null;       // powder spectrum, export and notes under the table
 
 function computeRamanCurve(phonon) {
     if (!phonon || !phonon.raman_intensities) return null;
@@ -296,9 +225,6 @@ function fixActiveModesDots() {
     const frq = phonon.eigenvalues[gi];
     if (!frq) return;
 
-    const symLabels = getModeSymmetry();
-    const activeSym = getActiveSymmetries(_g1pol, _g1ei, _g1es);
-
     chart.series.forEach(s => {
         if (s.options._isComparison || s.options.isWeightSeries || s.options.isLegendSeries) return;
         if (s.type !== 'scatter' && !(s.options && s.options.type === 'scatter')) return;
@@ -311,8 +237,7 @@ function fixActiveModesDots() {
             const modeIdx = point.modeIndex;
 
             if (modeIdx !== undefined && modeIdx !== null) {
-                const sym  = symLabels[modeIdx];
-                const show = sym ? activeSym.has(sym) : false;
+                const show = isActive(modeIdx);
 
                 point.update({
                     marker: {
@@ -348,7 +273,6 @@ function rebuildRamanTable() {
         : null;
 
     const symLabels = getModeSymmetry();
-    const activeSym = getActiveSymmetries(_g1pol, _g1ei, _g1es);
 
     let maxI1 = 0, maxI2 = 0;
     if (int1) { for (let i = 0; i < int1.length; i++) { if (int1[i] > maxI1) maxI1 = int1[i]; } }
@@ -356,7 +280,7 @@ function rebuildRamanTable() {
 
     const rows = freqs.map((f, i) => ({ f, i })).sort((a, b) => a.f - b.f);
 
-    const g1Porto  = portoLabel(_g1pol, _g1ei, _g1es);
+    const g1Porto  = describeGeometry(g1);
     const g1Header = `Intensity<br><small style="font-weight:normal">${g1Porto}</small>`;
     const g2Header = comparisonLabel
         ? `Intensity<br><small style="font-weight:normal">${comparisonLabel}</small>`
@@ -367,8 +291,8 @@ function rebuildRamanTable() {
 
     let bodyRows = rows.map(({ f, i }, rowIdx) => {
         const sym      = symLabels[i] || '?';
-        const isActive = activeSym.has(sym);
-        const bg       = isActive ? '#fff3f3' : (rowIdx % 2 === 0 ? '#f9f9f9' : 'white');
+        const active   = isActive(i);
+        const bg       = active ? '#fff3f3' : (rowIdx % 2 === 0 ? '#f9f9f9' : 'white');
 
         const freqCell = `<td style="${tdStyle}">
             <span style="color:#3498db;text-decoration:underline;cursor:pointer;font-weight:bold;"
@@ -383,9 +307,11 @@ function rebuildRamanTable() {
             ? ((int2[i] > 0 && maxI2 > 0) ? (int2[i] / maxI2).toFixed(3) : '—')
             : '<span style="color:#ccc">—</span>';
 
-        const symColor  = isActive ? '#27ae60' : '#999';
-        const symWeight = isActive ? 'bold' : 'normal';
-        const symCell = `<td style="${tdStyle}color:${symColor};font-weight:${symWeight};">${formatSymLabel(sym)}</td>`;
+        const symColor  = active ? '#27ae60' : '#999';
+        const symWeight = active ? 'bold' : 'normal';
+        const mix = g1Result && g1Result.mix[i];
+        const symCell = `<td style="${tdStyle}color:${symColor};font-weight:${symWeight};">${mix || formatSymLabel(sym)}</td>`;
+        const qCell = `<td style="${tdStyle}">${g1Result ? characterText(g1Result.lf[i]) : ''}</td>`;
 
         return `<tr data-band-index="${i}" style="border-bottom:1px solid #eee; background:${bg}; transition: background 0.2s;">
             <td style="${tdStyle}">${i + 1}</td>
@@ -393,6 +319,7 @@ function rebuildRamanTable() {
             <td style="${tdStyle}">${i1}</td>
             <td style="${tdStyle}">${i2}</td>
             ${symCell}
+            ${qCell}
         </tr>`;
     }).join('');
 
@@ -406,11 +333,13 @@ function rebuildRamanTable() {
                         <th style="${thStyle}">${g1Header}</th>
                         <th style="${thStyle}">${g2Header}</th>
                         <th style="${thStyle}">Symmetry</th>
+                        <th style="${thStyle}" title="For q along the light of geometry 1">TO / LO</th>
                     </tr>
                 </thead>
                 <tbody>${bodyRows}</tbody>
             </table>
         </div>`;
+    if (extras) wrapper.appendChild(extras.element);
 
     return true;
 }
@@ -453,10 +382,7 @@ p.selectModeByBandIndex = function (gamma_index, band_index) {
     }
 
     const freq = phonon.eigenvalues[gamma_index][band_index];
-    const symLabels = getModeSymmetry();
-    const sym = symLabels[band_index];
-    const isActive = getActiveSymmetries(_g1pol, _g1ei, _g1es).has(sym);
-    const modeColor = isActive ? '#e74c3c' : '#000000';
+    const modeColor = isActive(band_index) ? '#e74c3c' : '#000000';
 
     if (d.chart.xAxis && d.chart.xAxis[0]) {
         d.chart.xAxis[0].removePlotLine('selected-mode-line');
@@ -484,17 +410,9 @@ window.app = p;
 
 // The resonance phonons (08_excph_raman) are the same LDA calculation as the
 // Raman-tab ones up to the acoustic sum rule (<0.5 cm-1 apart). A selected
-// peak is animated from the Raman-tab file of the same geometry, so polar
+// peak is animated in geometry 1 set to the peak's Porto geometry, so polar
 // modes have the same LO/TO character, matched by symmetry and frequency.
-// Weak modes are labelled 'dark' there, hence the fallback.
 const RESONANCE_MATCH_CM = 1.0;
-const symmetryCache = new Map();
-function symmetriesFor(url) {
-    if (!symmetryCache.has(url)) {
-        symmetryCache.set(url, fetch(url).then(res => res.json()).then(data => data.mode_symmetry || []));
-    }
-    return symmetryCache.get(url);
-}
 
 function matchResonanceMode(peak, syms) {
     const k = p.phonon.gamma_index || 0;
@@ -509,19 +427,15 @@ function matchResonanceMode(peak, syms) {
 }
 
 function animateResonancePeak(peak, g) {
-    if (!peak || !g) return;
-    const url = makeFilename(g.prop, g.ei, g.es);
-    symmetriesFor(url).then(syms => {
-        if (_g1pol === g.prop && _g1ei === g.ei && _g1es === g.es && p.phonon) {
-            matchResonanceMode(peak, syms);
-            return;
-        }
-        document.getElementById('m1-pol').value = g.prop;
-        document.getElementById('m1-ei').value = g.ei;
-        document.getElementById('m1-es').value = g.es;
-        enforcePolConstraint('m1');
-        loadGeometry1(g.prop, g.ei, g.es, () => matchResonanceMode(peak, syms));
-    }).catch(err => console.error('Could not animate resonance peak:', err));
+    if (!peak || !g || !env) return;
+    const a = anglesFor(g.prop, g.ei, g.es);
+    if (p.phonon && g1Result && Object.keys(a).every((key) => Math.abs(g1[key] - a[key]) < 1e-9)) {
+        matchResonanceMode(peak, g1Result.labels);
+        return;
+    }
+    Object.assign(g1, a);
+    controls1.sync();
+    applyGeometry1(true, () => matchResonanceMode(peak, g1Result.labels));
 }
 
 const resonanceView = new ResonanceView({
@@ -541,7 +455,7 @@ installResonanceTab(p, resonanceView);
 const dispersionSymmetry = installDispersionSymmetry({
     page: p, chart: d, viewer: v,
     panel: document.getElementById('symmetry-panel'),
-    gammaDirection: () => _g1pol,
+    gammaDirection: () => geometryVectors(g1).q,
 });
 {
     const setPlotViewWithResonance = p.setPlotView.bind(p);
@@ -553,37 +467,7 @@ const dispersionSymmetry = installDispersionSymmetry({
         if (area) area.classList.toggle('symmetry-active', on);
         dispersionSymmetry.setVisible(on);
         if (changed && d.chart) requestAnimationFrame(() => d.chart && d.chart.reflow());
-    };
-}
-
-// Oriented view: polarized Raman spectra for any light direction, computed
-// from the Gamma-point force constants, Born charges and Raman tensor.
-const orientedView = installOrientedView({
-    page: p, viewer: v,
-    container: document.getElementById('oriented-view'),
-    dataUrl: 'zumbadb/ZMO_oriented.json',
-    loadSymmetry: () => loadDispersion().then((disp) => disp && disp.symmetry),
-});
-{
-    const setPlotViewBelow = p.setPlotView.bind(p);
-    p.setPlotView = function (view) {
-        const oriented = view === 'oriented';
-        if (oriented) p.activePlotView = 'oriented';
-        setPlotViewBelow(view);
-        const show = (id, visible, display = '') => {
-            const el = document.getElementById(id);
-            if (el) el.style.display = visible ? display : 'none';
-        };
-        show('oriented-view', oriented, 'block');
-        if (!oriented) { orientedView.deactivate(); return; }
-        show('highcharts', false);
-        show('raman-spectrum', false);
-        show('panel1', false);
-        show('panel2', false);
-        document.querySelectorAll('#plot-view-controls [data-plot-view]').forEach((button) => {
-            button.setAttribute('aria-selected', String(button.dataset.plotView === 'oriented'));
-        });
-        orientedView.activate();
+        if (p.activePlotView === 'raman' && extras) requestAnimationFrame(() => extras.draw());
     };
 }
 
@@ -591,86 +475,97 @@ function setPageTitle() {
     const el = document.getElementById('name');
     if (el) el.innerHTML = 'Zn<sub>2</sub>Mo<sub>3</sub>O<sub>8</sub>';
 }
-function updateNotationDisplay(panelId, pol, ei, es) {
-    const el = document.getElementById(panelId);
-    if (el) el.textContent = portoLabel(pol, ei, es);
+// ------------------------------------------------------------ geometries
+// The modes are computed from the Gamma-point data (ZMO_oriented.json); the
+// structure and the dispersion path come from one of the 27 Raman files.
+const ORIENTED_URL = 'zumbadb/ZMO_oriented.json';
+const TEMPLATE_URL = makeFilename('x', 'y', 'y');
+
+function showGeometryName(i, g) {
+    const label = describeGeometry(g);
+    document.getElementById(`m${i}-notation`).textContent = label;
+    document.getElementById(`m${i}-name`).textContent = label;
+    return label;
 }
 
-function debounce(fn, ms) {
-    let t;
-    return function (...args) { clearTimeout(t); t = setTimeout(() => fn(...args), ms); };
-}
-
-function loadGeometry1(pol, ei, es, onLoaded = null) {
-    _g1pol = pol; _g1ei = ei; _g1es = es;
-    const url   = makeFilename(pol, ei, es);
-    const label = portoLabel(pol, ei, es);
-    document.getElementById('m1-name').textContent = label;
-    updateNotationDisplay('m1-notation', pol, ei, es);
-
-    const token = ++g1LoadToken;
-    Promise.all([fetch(url).then(res => res.json()), loadDispersion()])
-        .then(([data, disp]) => {
-            if (token !== g1LoadToken) return;  // a newer geometry was picked meanwhile
-            g1Symmetries = data.mode_symmetry || [];
-            dispersionSymmetry.setDispersion(disp);
-            p.loadURL({ data: withDispersion(data, disp), name: label },
-                      onLoaded && (() => { p.loadCallback(); onLoaded(); }));
-            rebuildRamanTable();
-            fixActiveModesDots();
-            setPageTitle();
-        })
-        .catch(err => console.error("Could not load geometry:", err));
-}
-
-const _loadGeometry2 = debounce(function (pol, ei, es) {
-    const url   = makeFilename(pol, ei, es);
-    const label = portoLabel(pol, ei, es);
-    comparisonLabel = label;
-    document.getElementById('m2-name').textContent = label;
-    updateNotationDisplay('m2-notation', pol, ei, es);
-    const phonon = new PhononJson();
-    phonon.getFromURL(url, function () {
-        comparisonPhonon = phonon;
-        overlayComparisonRaman();
-        rebuildRamanTable(); 
+// full: reload the page with the geometry (3D view, dispersion); otherwise
+// only the Raman chart and table follow, while a slider moves
+let g1Reload = null;
+function applyGeometry1(full, onLoaded = null) {
+    if (!env) return;
+    clearTimeout(g1Reload);
+    g1Result = env.model.compute(g1);
+    const label = showGeometryName(1, g1);
+    sketch1.draw();
+    if (!full && p.phonon && p.phonon.eigenvalues) {
+        const gi = p.phonon.gamma_index || 0;
+        p.phonon.eigenvalues[gi] = g1Result.freqs.slice();
+        if (p.phonon.stored_eigenvalues) p.phonon.stored_eigenvalues[gi] = g1Result.freqs.slice();
+        p.phonon.raman_intensities = g1Result.intensities;
+        p.plotRaman();
+        g1Reload = setTimeout(() => applyGeometry1(true), 400);
+        return;
+    }
+    const geom = {
+        ...env.template,
+        qpoints: [[0, 0, 0]], eigenvalues: [g1Result.freqs], vectors: [g1Result.vectors], gamma_index: 0,
+        raman_intensities: g1Result.intensities, mode_symmetry: g1Result.labels, porto_label: label,
+    };
+    const keep = p.phonon && p.k === (p.phonon.gamma_index || 0) ? p.n : null;
+    dispersionSymmetry.setDispersion(env.disp);
+    p.loadURL({ data: withDispersion(geom, env.disp), name: label }, () => {
+        p.loadCallback();
+        if (onLoaded) onLoaded();
+        else if (keep !== null) p.selectModeByBandIndex(0, keep);
     });
-}, 300);
+    rebuildRamanTable();
+    fixActiveModesDots();
+    setPageTitle();
+}
 
-function getPorto(prefix) {
-    return {
-        pol: document.getElementById(`${prefix}-pol`).value,
-        ei:  document.getElementById(`${prefix}-ei`).value,
-        es:  document.getElementById(`${prefix}-es`).value,
+function applyGeometry2() {
+    if (!env) return;
+    g2Result = env.model.compute(g2);
+    comparisonLabel = showGeometryName(2, g2);
+    comparisonPhonon = { eigenvalues: [g2Result.freqs], raman_intensities: g2Result.intensities, gamma_index: 0 };
+    overlayComparisonRaman();
+    rebuildRamanTable();
+}
+
+function perFrame(fn) {
+    let pending = false;
+    return () => {
+        if (pending) return;
+        pending = true;
+        requestAnimationFrame(() => { pending = false; fn(); });
     };
 }
 
-function wireDropdowns() {
-    ['m1-pol', 'm1-ei', 'm1-es'].forEach(id => {
-        document.getElementById(id).addEventListener('change', function () {
-            enforcePolConstraint('m1');
-            const { pol, ei, es } = getPorto('m1');
-            updateNotationDisplay('m1-notation', pol, ei, es);
-            loadGeometry1(pol, ei, es);
-        });
-    });
+const controls1 = installGeometryControls(document.getElementById('m1-controls'), g1, {
+    onInput: perFrame(() => applyGeometry1(false)),
+    onChange: () => applyGeometry1(true),
+});
+installGeometryControls(document.getElementById('m2-controls'), g2, {
+    onInput: perFrame(applyGeometry2),
+    onChange: applyGeometry2,
+});
+const sketch1 = installSketch(document.getElementById('m1-sketch'), () => geometryVectors(g1));
+showGeometryName(1, g1);
+showGeometryName(2, g2);
 
-    ['m2-pol', 'm2-ei', 'm2-es'].forEach(id => {
-        document.getElementById(id).addEventListener('change', function () {
-            enforcePolConstraint('m2');
-            const { pol, ei, es } = getPorto('m2');
-            updateNotationDisplay('m2-notation', pol, ei, es);
-            _loadGeometry2(pol, ei, es);
-        });
+const toggle = document.getElementById('g2-toggle');
+if (toggle) {
+    toggle.addEventListener('change', function () {
+        showGeometry2 = toggle.checked;
+        overlayComparisonRaman();
     });
+}
 
-    const toggle = document.getElementById('g2-toggle');
-    if (toggle) {
-        toggle.addEventListener('change', function () {
-            showGeometry2 = toggle.checked;
-            overlayComparisonRaman();
-        });
-    }
+function strongestLine() {
+    if (!g1Result || !p.phonon) return;
+    let best = 0;
+    g1Result.intensities.forEach((I, n) => { if (I > g1Result.intensities[best]) best = n; });
+    p.selectModeByBandIndex(p.phonon.gamma_index || 0, best);
 }
 
 p.materialsIndex = [];
@@ -683,16 +578,19 @@ zumbaSource.get_materials(function (materials) {
         p.materialsIndex.push(materials[i]);
     }
     p.renderMaterialsMenu();
-    wireDropdowns();
 
-    enforcePolConstraint('m1');
-    enforcePolConstraint('m2');
-
-    const { pol: p1, ei: e1, es: s1 } = getPorto('m1');
-    updateNotationDisplay('m1-notation', p1, e1, s1);
-    loadGeometry1(p1, e1, s1);
-
-    const { pol: p2, ei: e2, es: s2 } = getPorto('m2');
-    updateNotationDisplay('m2-notation', p2, e2, s2);
-    _loadGeometry2(p2, e2, s2);
+    Promise.all([
+        fetch(ORIENTED_URL).then(res => res.json()),
+        loadDispersion(),
+        fetch(TEMPLATE_URL).then(res => res.json()),
+    ]).then(([data, disp, template]) => {
+        env = { model: new GeometryModel({ data, symmetry: disp && disp.symmetry }), disp, template };
+        extras = createRamanExtras({
+            model: env.model,
+            getResults: () => [g1Result, showGeometry2 ? g2Result : null],
+            onStrongest: strongestLine,
+        });
+        applyGeometry2();
+        applyGeometry1(true);
+    }).catch(err => console.error('Could not load the Raman data:', err));
 });

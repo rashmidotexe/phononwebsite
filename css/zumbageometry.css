@@ -1,0 +1,26 @@
+/* geometry sliders of the ZMO Raman tab and the block under its table (zumbageometry.js) */
+.geo-controls { font-size: 12px; }
+.geo-row { display: flex; align-items: center; gap: 5px; margin-bottom: 4px; }
+.geo-row label { width: 18px; flex-shrink: 0; font-weight: bold; font-style: italic; color: #333; }
+.geo-row input[type="range"] { flex: 1 1 auto; min-width: 0; margin: 0; }
+.geo-row input[type="number"] { width: 3.8em; font-size: 11px; padding: 1px 2px; border: 1px solid #b6c2cf; border-radius: 3px; }
+.geo-presets { gap: 4px; color: #555; }
+.geo-presets span { margin-right: 2px; }
+.geo-presets button, .geo-tools button {
+    font-size: 11px; padding: 1px 8px; border: 1px solid #b6c2cf; border-radius: 3px;
+    background: #fff; cursor: pointer;
+}
+.geo-presets button:hover, .geo-tools button:hover { background: #eef2f7; }
+.geo-presets button[aria-pressed="true"] { background: #2c3e50; border-color: #2c3e50; color: #fff; }
+.geo-axes { font-size: 11px; color: #555; margin: 2px 0 4px 0; }
+.geo-sketch { display: block; width: 170px !important; height: 140px !important; margin: 2px auto; border: 1px solid #e3e7ec; border-radius: 4px; cursor: grab; touch-action: none; }
+
+.geo-extras { font-size: 12px; color: #1f2937; padding: 8px 4px 16px 4px; }
+.geo-tools { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.geo-powlab { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.geo-powlab select { font-size: 12px; }
+.geo-status { color: #6b7280; font-style: italic; }
+.geo-powder { height: 200px; }
+.geo-extras details { margin-top: 6px; }
+.geo-extras summary { cursor: pointer; color: #2c3e50; }
+.geo-extras details p { line-height: 1.45; margin: 4px 0; }

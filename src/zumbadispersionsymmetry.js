@@ -339,6 +339,7 @@ export function installDispersionSymmetry({ page, chart, viewer, panel, gammaDir
         if (qhat) return qhat;
         if (k === (phonon.gamma_index || 0) && gammaDirection) {
             const axis = gammaDirection();
+            if (Array.isArray(axis)) return axis;
             return { x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] }[axis] || null;
         }
         return null;

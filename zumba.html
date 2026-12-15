@@ -6,7 +6,7 @@
     <meta name="copyright" content="2014 Theoretical Solid-State Physics Group of University of Luxembourg">
     <meta http-equiv="content-language" content="text/html; charset=utf-8; en">
     <meta name="title" content="ZMO Raman Visualizations">
-    <meta name="description" content="Interactive visualization of Raman spectra for Zn₂Mo₃O₈ (ZMO) with Porto notation geometry selection.">
+    <meta name="description" content="Interactive visualization of Raman spectra for Zn₂Mo₃O₈ (ZMO) for any scattering geometry.">
     <meta name="keywords" content="phonons, Raman, ZMO, Zn2Mo3O8, Porto notation, visualization">
     <meta name="Title" content="ZMO Raman Animation">
     <meta name="Format" content="text/html">
@@ -18,7 +18,7 @@
     <link rel="stylesheet" type="text/css" href="css/style.css">
     <link rel="stylesheet" type="text/css" href="css/zumbaresonance.css">
     <link rel="stylesheet" type="text/css" href="css/zumbasymmetry.css">
-    <link rel="stylesheet" type="text/css" href="css/zumbaoriented.css">
+    <link rel="stylesheet" type="text/css" href="css/zumbageometry.css">
 
     <style>
         .flex-container {
@@ -195,31 +195,8 @@
                             <span class="stripe stripe-1"></span>
                             Geometry 1
                         </h3>
-
-                        <div class="porto-row">
-                            <label>e<sub>i</sub></label>
-                            <select id="m1-ei">
-                                <option value="x">x</option>
-                                <option value="y">y</option>
-                                <option value="z">z</option>
-                            </select>
-                        </div>
-                        <div class="porto-row">
-                            <label>e<sub>s</sub></label>
-                            <select id="m1-es">
-                                <option value="x">x</option>
-                                <option value="y">y</option>
-                                <option value="z">z</option>
-                            </select>
-                        </div>
-                        <div class="porto-row">
-                            <label>prop</label>
-                            <select id="m1-pol">
-                                <option value="x">x</option>
-                                <option value="y">y</option>
-                                <option value="z">z</option>
-                            </select>
-                        </div>
+                        <div class="geo-controls" id="m1-controls"></div>
+                        <canvas class="geo-sketch" id="m1-sketch" width="170" height="140" aria-label="Crystal axes, q and the two polarizations of geometry 1. Drag to rotate, double-click to reset."></canvas>
 
                         <div class="porto-notation" id="m1-notation">x(xx)x</div>
                         <div class="zumba-name" id="m1-name">—</div>
@@ -235,31 +212,7 @@
                                 overlay
                             </label>
                         </h3>
-
-                        <div class="porto-row">
-                            <label>e<sub>i</sub></label>
-                            <select id="m2-ei">
-                                <option value="x">x</option>
-                                <option value="y">y</option>
-                                <option value="z">z</option>
-                            </select>
-                        </div>
-                        <div class="porto-row">
-                            <label>e<sub>s</sub></label>
-                            <select id="m2-es">
-                                <option value="x">x</option>
-                                <option value="y">y</option>
-                                <option value="z">z</option>
-                            </select>
-                        </div>
-                        <div class="porto-row">
-                            <label>prop</label>
-                            <select id="m2-pol">
-                                <option value="x">x</option>
-                                <option value="y">y</option>
-                                <option value="z">z</option>
-                            </select>
-                        </div>
+                        <div class="geo-controls" id="m2-controls"></div>
 
                         <div class="porto-notation notation-2" id="m2-notation">x(xx)x</div>
                         <div class="zumba-name" id="m2-name">—</div>
@@ -428,7 +381,6 @@
                     <button type="button" role="tab" data-plot-view="dispersion" aria-selected="false">Dispersion</button>
                     <button type="button" role="tab" data-plot-view="raman" aria-selected="false">Raman</button>
                     <button type="button" role="tab" data-plot-view="resonance" aria-selected="false">Resonance</button>
-                    <button type="button" role="tab" data-plot-view="oriented" aria-selected="false">Oriented</button>
                 </div>
                 <div id="plot-chart-area">
                     <div id="highcharts"></div>
@@ -438,7 +390,6 @@
                         <div id="raman-table-container"></div>
                     </div>
                     <div id="resonance-view"></div>
-                    <div id="oriented-view" style="display:none"></div>
                 </div>
             </div>
 

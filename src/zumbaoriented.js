@@ -14,7 +14,8 @@
  * of q, with or without the long-range field.
  *
  * The approach follows the "Raman spectra of oriented samples" section of
- * the CuInSe2 / CuInS2 zone-folding explorer.
+ * the CuInSe2 / CuInS2 zone-folding explorer. Used by the Raman tab
+ * (zumbageometry.js), whose two geometries take any light direction.
  */
 
 export const AMU_RY = 911.44424310865645;
@@ -196,10 +197,19 @@ export class OrientedRaman {
         this.cache = new Map();
     }
 
-    // modes for the unit vector q (null: no long-range field, TO only)
+    // optical modes for the unit vector q (null: no long-range field, TO only)
     modes(q) {
+        return this.allModes(q).slice(3);
+    }
+
+    // all 3 nat modes, the three acoustic ones first
+    allModes(q) {
         const key = q ? q.map((x) => x.toFixed(6)).join(',') : 'TO';
         if (this.cache.has(key)) return this.cache.get(key);
+        // slider drags visit many directions: keep the TO set and the last few
+        if (this.cache.size > 12) {
+            for (const k of this.cache.keys()) { if (k !== 'TO') { this.cache.delete(k); break; } }
+        }
         const { n, nat, masses } = this;
         const m = Array.from({ length: n }, (_, i) => masses[Math.floor(i / 3)]);
         let qz = null, fac = 0;
@@ -241,9 +251,8 @@ export class OrientedRaman {
             for (let s = 0; s < nat; s++) for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) P[a] += this.zstar[s][a][b] * u[3 * s + b];
             return { f, e, u, R, P };
         });
-        const out = modes.slice(3);           // drop the three acoustic modes
-        this.cache.set(key, out);
-        return out;
+        this.cache.set(key, modes);
+        return modes;
     }
 
     intensity(mode, pairs) {

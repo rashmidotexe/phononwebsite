@@ -61,3 +61,36 @@ describe('ZMO oriented Raman', () => {
         assert.ok(raw.every((l) => l.I >= 0));
     });
 });
+
+describe('ZMO Raman tab geometries', async () => {
+    const { GeometryModel, anglesFor, portoLabel } = await import('../src/zumbageometry.js');
+    const disp = JSON.parse(fs.readFileSync(path.join(ROOT, 'zumbadb/ZMO_dispersion.json'), 'utf8'));
+    const geo = new GeometryModel({ data, symmetry: disp.symmetry });
+
+    it('turns every Porto geometry into angles and back', () => {
+        for (const k of 'xyz') for (const a of 'xyz') for (const b of 'xyz') {
+            if (a === k || b === k) continue;
+            assert.equal(portoLabel(anglesFor(k, a, b)), `${k}(${a},${b})${k}`);
+        }
+        assert.equal(portoLabel({ theta: 45, phi: 0, alpha: 0, beta: 0 }), null);
+    });
+
+    it('follows the C6v selection rules on the axes', () => {
+        const active = (k, a, b) => {
+            const r = geo.compute(anglesFor(k, a, b));
+            return new Set(r.labels.filter((_, n) => r.active[n]));
+        };
+        assert.deepEqual([...active('x', 'z', 'z')], ['A_1']);
+        assert.deepEqual([...active('x', 'y', 'z')], ['E_1']);
+        assert.deepEqual([...active('z', 'x', 'y')], ['E_2']);
+        assert.deepEqual([...active('z', 'x', 'x')].sort(), ['A_1', 'E_2']);
+    });
+
+    it('gives 78 modes with the acoustic ones first and mixed modes off the axes', () => {
+        const r = geo.compute({ theta: 45, phi: 0, alpha: 0, beta: 0 });
+        assert.equal(r.freqs.length, 78);
+        assert.deepEqual(r.labels.slice(0, 3), ['acoustic', 'acoustic', 'acoustic']);
+        assert.ok(r.lf.some((x) => x !== null && x > 0.05 && x < 0.95));
+        assert.ok(r.mix.some(Boolean));
+    });
+});
