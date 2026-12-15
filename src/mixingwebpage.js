@@ -1019,7 +1019,7 @@ export class MixingWebpage extends PhononWebpage {
                 note += ". ";
             }
             if (sampled.coarsePath) {
-                note += "For a cell this large the band path is sampled more coarsely, and each change of the slider takes several seconds (up to about 15 for the largest cells); a new slider position replaces one still being computed. ";
+                note += "For a cell this large the band path is sampled more coarsely, and each change of the slider takes several seconds (up to about 45 for the largest cells); a new slider position replaces one still being computed. ";
             }
         }
         if (nacMode === 'interpolated' && this.material2) {
@@ -1496,6 +1496,12 @@ export class MixingWebpage extends PhononWebpage {
         this.markSelectedMaterials();
         this.renderMaterial2Menu();
         this.refreshMixing(true, callback);
+    }
+
+    enforceVisualizationLimits() {
+        // the mixed cell (up to 864 sites) is replaced at every slider step, not by a
+        // change of the repetitions: too many atoms shows one cell instead of an alert
+        return super.enforceVisualizationLimits(true);
     }
 
     loadCallback() {

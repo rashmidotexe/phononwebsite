@@ -3415,24 +3415,36 @@ function foldIntoSupercell(primitive, family, superLattice, superPositionsRed, s
         let qCart = toCartesian(q);
         let directionPrimitive = direction ? toPrimitive(toCartesian(direction)) : null;
         let out = zeroMatrix(size);
+        // exp(-2 pi i g.(r_J - r_I)) = exp(i theta_I) exp(-i theta_J), theta_I = 2 pi g.r_I:
+        // one cosine and sine per atom instead of per pair
+        let cosines = new Float64Array(natoms);
+        let sines = new Float64Array(natoms);
         for (let g of folding) {
             let k = [0, 1, 2].map((d) => qCart[d] + g[d]);
             let block = toCanonical(primitive, primitive.evaluate(toPrimitive(k), directionPrimitive));
             for (let I = 0; I < natoms; I++) {
-                for (let J = 0; J < natoms; J++) {
-                    let phase = -2 * Math.PI * (
-                        g[0] * (positionsCar[J][0] - positionsCar[I][0]) +
-                        g[1] * (positionsCar[J][1] - positionsCar[I][1]) +
-                        g[2] * (positionsCar[J][2] - positionsCar[I][2])
-                    );
-                    let cos = Math.cos(phase) / count;
-                    let sin = Math.sin(phase) / count;
-                    for (let p = 0; p < 3; p++) {
+                let theta = 2 * Math.PI * (g[0] * positionsCar[I][0] + g[1] * positionsCar[I][1] + g[2] * positionsCar[I][2]);
+                cosines[I] = Math.cos(theta) / Math.sqrt(count);
+                sines[I] = Math.sin(theta) / Math.sqrt(count);
+            }
+            for (let I = 0; I < natoms; I++) {
+                let cI = cosines[I];
+                let sI = sines[I];
+                let row = sublattice[I] * 3;
+                for (let p = 0; p < 3; p++) {
+                    let blockRe = block.real[row + p];
+                    let blockIm = block.imag[row + p];
+                    let outRe = out.real[I * 3 + p];
+                    let outIm = out.imag[I * 3 + p];
+                    for (let J = 0; J < natoms; J++) {
+                        let cos = cI * cosines[J] + sI * sines[J];
+                        let sin = sI * cosines[J] - cI * sines[J];
+                        let column = sublattice[J] * 3;
                         for (let r = 0; r < 3; r++) {
-                            let re = block.real[sublattice[I] * 3 + p][sublattice[J] * 3 + r];
-                            let im = block.imag[sublattice[I] * 3 + p][sublattice[J] * 3 + r];
-                            out.real[I * 3 + p][J * 3 + r] += re * cos - im * sin;
-                            out.imag[I * 3 + p][J * 3 + r] += re * sin + im * cos;
+                            let re = blockRe[column + r];
+                            let im = blockIm[column + r];
+                            outRe[J * 3 + r] += re * cos - im * sin;
+                            outIm[J * 3 + r] += re * sin + im * cos;
                         }
                     }
                 }
@@ -3644,8 +3656,9 @@ const LATTICE_WORLDS = {
 // the doubled CsCl cell of the fcc world: rows of rocksaltLattice(2 b) in the basis b I
 const CSCL_TO_FCC = [[0, 1, 1], [1, 0, 1], [1, 1, 0]];
 // mixtures of more sites are not offered (a slider step would take too long: about
-// 11 s at 456 sites with the eigenvalues on 4 cores, eigenpool.js)
-const MAX_UNION_SITES = 456;
+// 11 s at 456 sites and 45 s at 864 with the eigenvalues on 4 cores, eigenpool.js);
+// 864 is the largest common cell of the family pairs
+const MAX_UNION_SITES = 864;
 // above this many sites the band path is sampled more coarsely: a slider step costs
 // about (q-points) x (sites)^3 and keeps (q-points) x (sites)^2 numbers, so the
 // points per segment go as (THIN_SITES / sites)^1.5, at least 3
@@ -4141,8 +4154,45 @@ function foldWorldSites(sites, S, target) {
     return out;
 }
 
-function worldSiteKey(site, S) {
-    return site.sub + ':' + reduceIntoCell(site.n, S).join(',');
+function worldSiteKeyer(S) {
+    /*
+    a numeric key for a site (sublattice, lattice vector) modulo the lattice of S:
+    the sublattice's index in the order first seen, then the representative of the
+    lattice vector in the box of the Hermite normal form (as reduceIntoCell); the
+    planner keys every site for every candidate translation
+    */
+    let H = cachedHermite(S);
+    let [h00, h01, h02] = H[0];
+    let h11 = H[1][1];
+    let h12 = H[1][2];
+    let h22 = H[2][2];
+    let subs = new Map();
+    return (sub, a, b, c) => {
+        let v0 = Math.round(a);
+        let v1 = Math.round(b);
+        let v2 = Math.round(c);
+        let q = Math.floor(v0 / h00);
+        if (q) {
+            v0 -= q * h00;
+            v1 -= q * h01;
+            v2 -= q * h02;
+        }
+        q = Math.floor(v1 / h11);
+        if (q) {
+            v1 -= q * h11;
+            v2 -= q * h12;
+        }
+        q = Math.floor(v2 / h22);
+        if (q) {
+            v2 -= q * h22;
+        }
+        let index = subs.get(sub);
+        if (index === undefined) {
+            index = subs.size;
+            subs.set(sub, index);
+        }
+        return ((index * h00 + v0) * h11 + v1) * h22 + v2;
+    };
 }
 
 function sharedSites(sites1, sites2, S) {
@@ -4481,12 +4531,20 @@ function csclInFccWorld(endpoint) {
 }
 
 let hermiteCache = new Map();
+let hermiteByMatrix = new WeakMap();
 function cachedHermite(S) {
+    // by the matrix object first: the planner asks for the same S for every site
+    let H = hermiteByMatrix.get(S);
+    if (H) {
+        return H;
+    }
     let key = S.map((row) => row.join(',')).join(';');
     if (!hermiteCache.has(key)) {
         hermiteCache.set(key, hermiteRows(S));
     }
-    return hermiteCache.get(key);
+    H = hermiteCache.get(key);
+    hermiteByMatrix.set(S, H);
+    return H;
 }
 
 function reduceIntoCell(n, S) {
@@ -4766,7 +4824,8 @@ function prepareWorldPair(endpoint1, endpoint2) {
         // reframeEndpoint keeps supercell M S; here the cell is S2 P after the rotation
         turned.info.supercell = mat.matrix_multiply(base2.info.supercell, option.P).map((row) => row.map(Math.round));
         let p2 = into(turned, S);
-        let keys1 = p1.info.sites.map((site) => worldSiteKey(site, S));
+        let key = worldSiteKeyer(S);
+        let keys1 = p1.info.sites.map((site) => key(site.sub, site.n[0], site.n[1], site.n[2]));
         let index1 = new Map(keys1.map((k, i) => [k, i]));
         // translations of material 2: quarters of the body diagonal (the fcc world's
         // site cycle) and lattice vectors of the parent modulo the common cell (an
@@ -4775,10 +4834,7 @@ function prepareWorldPair(endpoint1, endpoint2) {
         for (let j of shifts) {
             let moved = p2.info.sites.map((site) => shiftWorldSite(site, j, world));
             for (let n of sharedSites(p1.info.sites, moved, S).translations) {
-                let keys2 = p2.info.sites.map((site) => {
-                    let moved = shiftWorldSite(site, j, world);
-                    return worldSiteKey({ sub: moved.sub, n: moved.n.map((v, k) => v + n[k]) }, S);
-                });
+                let keys2 = moved.map((site) => key(site.sub, site.n[0] + n[0], site.n[1] + n[1], site.n[2] + n[2]));
                 let shared = 0;
                 let agree = 0;
                 keys2.forEach((k, i) => {
